@@ -104,6 +104,7 @@ with tempfile.TemporaryDirectory() as temp:
             run(env, "download", f"{base}/{first}", dest, expected=3)
             run(env, "resume", first_id, expected=3)
             run(env, "resume", "all")
+            run(env, "resume", "all", "--parallel")
             assert server.arrivals["/" + first] == 1
             assert len(list(state.glob("*.json"))) == COUNT
 

@@ -31,10 +31,12 @@ jobs:
           dotnet publish ./cli-file-downloader/cli-file-downloader.csproj -c Release -r win-x64 --self-contained true -o ./publish -p:Version=0.1.${{ github.run_number }} -p:ContinuousIntegrationBuild=true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path ./publish/cli-file-downloader.exe)) { throw 'Native executable was not produced' }
-      - name: Test interrupted-download recovery and 20 concurrent sessions
+      - name: Test interrupted downloads, concurrent sessions and batch resume
         shell: pwsh
         run: |
           python ./tests/smoke.py ./publish/cli-file-downloader.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ./tests/resume_all_smoke.py ./publish/cli-file-downloader.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ./tests/parallel_smoke.py ./publish/cli-file-downloader.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

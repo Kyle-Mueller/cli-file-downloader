@@ -15,14 +15,14 @@ using System.Threading.Tasks;
 using System.Collections.Generic;
 
 // Resilient Downloader - .NET 11, Windows. No NuGet dependencies.
-internal static class Program
+internal static partial class Program
 {
     private const int BufferSize = 1024 * 1024;
     private const long CheckpointBytes = 32L * 1024 * 1024;
     private static readonly TimeSpan CheckpointInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan NetworkTimeout = TimeSpan.FromSeconds(30);
     private static readonly CancellationTokenSource Shutdown = new();
-    private static volatile bool _downloading;
+    private static int _activeDownloads;
 
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
@@ -41,7 +41,7 @@ internal static class Program
         }
         Console.CancelKeyPress += (_, e) =>
         {
-            if (!_downloading) return;
+            if (Volatile.Read(ref _activeDownloads) == 0) return;
             e.Cancel = true;
             Shutdown.Cancel();
         };
@@ -64,59 +64,7 @@ internal static class Program
             Directory.CreateDirectory(root);
             if (args.Length != 0) return await RunCommandAsync(args, store);
 
-            Console.WriteLine("Resilient Downloader | .NET 11");
-            Console.WriteLine($"State directory: {root}");
-            while (!Shutdown.IsCancellationRequested)
-            {
-                var jobs = store.Load();
-                Console.WriteLine("\n=== Unfinished downloads ===");
-                if (jobs.Count == 0) Console.WriteLine("No unfinished downloads.");
-                for (int i = 0; i < jobs.Count; i++)
-                {
-                    var job = jobs[i];
-                    string status = store.IsActive(job) ? "Active in another session" : "Paused";
-                    Console.WriteLine($"[{i + 1}] [{status}] {job.FileName} - {Amount(job.DurableBytes)}" +
-                        (job.TotalBytes is long total ? $" / {Amount(total)} ({Percent(job.DurableBytes, total):F1}%)" : ""));
-                    Console.WriteLine($"    {job.FinalPath}");
-                    if (job.ReadyToCommit) Console.WriteLine("    Downloaded; awaiting final rename.");
-                }
-                Console.WriteLine("\n[N] New download  [A] Resume all  [Q] Quit");
-                Console.Write("Select: ");
-                string? input = Console.ReadLine()?.Trim();
-                if (input is null || input.Equals("Q", StringComparison.OrdinalIgnoreCase)) break;
-
-                if (input.Equals("N", StringComparison.OrdinalIgnoreCase))
-                {
-                    try
-                    {
-                        var job = CreateJob(store);
-                        if (job is not null) await RunDownloadAsync(job, store);
-                    }
-                    catch (DownloadBusyException ex)
-                    {
-                        Console.WriteLine(ex.Message);
-                    }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
-                        or NotSupportedException)
-                    {
-                        Console.WriteLine($"Could not create download: {ex.Message}");
-                    }
-                }
-                else if (input.Equals("A", StringComparison.OrdinalIgnoreCase))
-                {
-                    foreach (var job in jobs)
-                    {
-                        if (Shutdown.IsCancellationRequested) break;
-                        await RunDownloadAsync(job, store);
-                    }
-                }
-                else if (int.TryParse(input, out int index) && index >= 1 && index <= jobs.Count)
-                {
-                    await RunDownloadAsync(jobs[index - 1], store);
-                }
-                else Console.WriteLine("Invalid selection.");
-            }
-            return 0;
+            return await RunMenuAsync(store, root);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -124,18 +72,6 @@ internal static class Program
             return 1;
         }
         finally { Http.Dispose(); }
-    }
-
-    private static void PrintUsage()
-    {
-        Console.WriteLine("cli-file-downloader [command]");
-        Console.WriteLine("  (no arguments)                 Interactive download manager");
-        Console.WriteLine("  download <url> <directory>     Start or resume the same download");
-        Console.WriteLine("  list [--status]               List unfinished jobs; optionally include active/paused");
-        Console.WriteLine("  Multiple sessions can download different files concurrently.");
-        Console.WriteLine("  resume <job-id|all>            Resume saved jobs without prompting");
-        Console.WriteLine("  --help                        Show this help");
-        Console.WriteLine("Exit codes: 0 = success, 1 = failed/paused, 2 = invalid arguments, 3 = already active, 130 = interrupted.");
     }
 
     private static async Task<int> RunCommandAsync(string[] args, StateStore store)
@@ -170,19 +106,22 @@ internal static class Program
                 return 1;
             }
         }
-        if (args.Length == 2 && args[0].Equals("resume", StringComparison.OrdinalIgnoreCase))
+        if (args.Length >= 2 && args[0].Equals("resume", StringComparison.OrdinalIgnoreCase))
         {
             if (args[1].Equals("all", StringComparison.OrdinalIgnoreCase))
             {
-                int result = 0;
-                foreach (var job in jobs)
+                string mode = args.Length == 2 ? "--sequential" : args[2];
+                if (args.Length > 3 || mode is not ("--sequential" or "--parallel"))
                 {
-                    int code = await RunDownloadAsync(job, store);
-                    if (code == 130) return code;
-                    // Jobs already owned by another process are not failures.
-                    if (code != 0 && code != 3) result = 1;
+                    Console.Error.WriteLine("Use resume all [--sequential | --parallel].");
+                    return 2;
                 }
-                return result;
+                return await ResumeAllAsync(jobs, store, parallel: mode == "--parallel");
+            }
+            if (args.Length != 2)
+            {
+                Console.Error.WriteLine("Use resume <job-id>, or specify a mode with resume all.");
+                return 2;
             }
             var selected = jobs.FirstOrDefault(j => j.Id.Equals(args[1], StringComparison.OrdinalIgnoreCase));
             if (selected is null)
@@ -196,10 +135,48 @@ internal static class Program
         return 2;
     }
 
+    private static async Task<int> ResumeAllAsync(List<DownloadJob> jobs, StateStore store, bool parallel)
+    {
+        if (jobs.Count == 0)
+        {
+            if (!Console.IsOutputRedirected) Console.WriteLine("No unfinished downloads.");
+            return 0;
+        }
+
+        Ui.Heading(parallel ? "Resume all / Parallel" : "Resume all / Sequential");
+        int[] results;
+        if (parallel)
+        {
+            Console.WriteLine("  Press Ctrl+C to save progress and exit.");
+            // Opening a destination (especially a mapped drive) can block before the first await.
+            results = await Task.WhenAll(jobs.Select((job, i) => Task.Run(() =>
+                RunDownloadAsync(job, store, new TransferOutput($"[{i + 1}] {job.FileName}")))));
+        }
+        else
+        {
+            var finished = new List<int>();
+            foreach (var job in jobs)
+            {
+                if (Shutdown.IsCancellationRequested) break;
+                finished.Add(await RunDownloadAsync(job, store));
+            }
+            results = finished.ToArray();
+        }
+
+        int completed = results.Count(code => code == 0);
+        int skipped = results.Count(code => code == 3);
+        int failed = results.Count(code => code == 1);
+        int interrupted = jobs.Count - completed - skipped - failed;
+        Ui.Heading("Resume summary");
+        Console.WriteLine($"  {completed} completed   {skipped} already active   {failed} failed or paused" +
+            (interrupted > 0 ? $"   {interrupted} interrupted or pending" : ""));
+        return Shutdown.IsCancellationRequested ? 130 : failed > 0 ? 1 : 0;
+    }
+
     private static DownloadJob? CreateJob(StateStore store,
         string? inputUrl = null, string? inputDirectory = null, bool nonInteractive = false)
     {
-        if (!nonInteractive) Console.Write("File URL: ");
+        if (!nonInteractive) Ui.Prompt("File URL");
         string? text = nonInteractive ? inputUrl?.Trim() : Console.ReadLine()?.Trim();
         if (string.IsNullOrWhiteSpace(text)) return null;
         if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
@@ -217,7 +194,7 @@ internal static class Program
                 Console.Error.WriteLine("The URL must end in a valid Windows file name.");
                 return null;
             }
-            Console.Write("Local file name: ");
+            Ui.Prompt("Local file name");
             fileName = Console.ReadLine()?.Trim() ?? "";
             if (!ValidFileName(fileName))
             {
@@ -225,7 +202,7 @@ internal static class Program
                 return null;
             }
         }
-        if (!nonInteractive) Console.Write("Destination folder: ");
+        if (!nonInteractive) Ui.Prompt("Destination folder");
         string? directory = (nonInteractive ? inputDirectory : Console.ReadLine())?.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(directory)) return null;
         directory = Environment.ExpandEnvironmentVariables(directory);
@@ -295,16 +272,19 @@ internal static class Program
             "0123456789\u00b9\u00b2\u00b3".Contains(first[3]));
     }
 
-    private static async Task<int> RunDownloadAsync(DownloadJob job, StateStore store)
+    private static async Task<int> RunDownloadAsync(DownloadJob job, StateStore store, TransferOutput? output = null)
     {
+        output ??= new TransferOutput();
+        Interlocked.Increment(ref _activeDownloads);
         try
         {
+            if (Shutdown.IsCancellationRequested) return 130;
             // Keep the lease for the entire transfer, including every retry and
             // final rename. The OS releases the handle on process exit/crash.
             using var lease = store.TryAcquireTarget(job.FinalPath);
             if (lease is null)
             {
-                Console.WriteLine($"Skipping {job.FileName}: already active in another session.");
+                output.Line($"Skipping {job.FileName}: already active in another session.", ConsoleColor.Yellow);
                 return 3;
             }
 
@@ -315,34 +295,33 @@ internal static class Program
             {
                 if (File.Exists(job.FinalPath))
                 {
-                    Console.WriteLine($"Already completed: {job.FinalPath}");
+                    output.Line($"Already completed: {job.FinalPath}", ConsoleColor.Green);
                     return 0;
                 }
-                Console.Error.WriteLine($"Saved job no longer exists: {job.Id}. Refresh the menu.");
+                output.Error($"Saved job no longer exists: {job.Id}. Refresh the menu.");
                 return 1;
             }
             if (!StateStore.SameTarget(current.FinalPath, job.FinalPath))
             {
-                Console.Error.WriteLine("Saved job destination changed. Refresh the menu.");
+                output.Error("Saved job destination changed. Refresh the menu.");
                 return 1;
             }
-            return await RunOwnedDownloadAsync(current, store);
+            return await RunOwnedDownloadAsync(current, store, output);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
             or ArgumentException or NotSupportedException)
         {
-            Console.Error.WriteLine($"Could not access download state: {ex.Message}");
+            output.Error($"Could not access download state: {ex.Message}");
             return 1;
         }
+        finally { Interlocked.Decrement(ref _activeDownloads); }
     }
 
-    private static async Task<int> RunOwnedDownloadAsync(DownloadJob job, StateStore store)
+    private static async Task<int> RunOwnedDownloadAsync(DownloadJob job, StateStore store, TransferOutput output)
     {
         CancellationToken ct = Shutdown.Token;
-        _downloading = true;
-        Console.WriteLine($"\nDownloading {job.FileName}");
-        Console.WriteLine($"Destination: {job.FinalPath}");
-        Console.WriteLine("Press Ctrl+C to save progress and exit. Temporary failures retry indefinitely.");
+        output.Line($"Downloading to {job.FinalPath}", ConsoleColor.Cyan);
+        if (!output.IsParallel) output.Line("Press Ctrl+C to save progress and exit.");
         int failures = 0;
         try
         {
@@ -352,9 +331,9 @@ internal static class Program
                 long before = job.DurableBytes;
                 try
                 {
-                    if (await AttemptAsync(job, store, ct))
+                    if (await AttemptAsync(job, store, output, ct))
                     {
-                        Console.WriteLine($"\nCompleted: {job.FinalPath}");
+                        output.Line($"Completed: {job.FinalPath}", ConsoleColor.Green);
                         return 0;
                     }
                     // A valid short range or a safe restart, not a network failure.
@@ -362,8 +341,7 @@ internal static class Program
                 }
                 catch (StopDownloadException ex)
                 {
-                    Console.WriteLine($"\nDownload paused: {ex.Message}");
-                    Console.WriteLine("The saved job remains in the menu.");
+                    output.Line($"Download paused: {ex.Message}", ConsoleColor.Yellow);
                     return 1;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested && IsRetryable(ex))
@@ -373,32 +351,28 @@ internal static class Program
                     TimeSpan delay = TimeSpan.FromSeconds(Math.Min(60, 1 << failures));
                     if (ex is RetryDownloadException retry && retry.RetryAfter is TimeSpan after && after > delay)
                         delay = after > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : after;
-                    Console.WriteLine($"\n[{DateTime.Now:HH:mm:ss}] {ex.Message}");
-                    Console.WriteLine($"Saved: {Amount(job.DurableBytes)}. Retrying in {delay.TotalSeconds:F0}s...");
+                    output.Line($"Retrying in {delay.TotalSeconds:F0}s. {Amount(job.DurableBytes)} saved. {ex.Message}", ConsoleColor.Yellow);
                     await Task.Delay(delay, ct);
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            Console.WriteLine($"\nStopped. Last saved checkpoint: {Amount(job.DurableBytes)}.");
-            Console.WriteLine("Run the program again and select this download to resume.");
+            output.Line($"Stopped. Last saved checkpoint: {Amount(job.DurableBytes)}.", ConsoleColor.Yellow);
             return 130;
         }
         catch (Exception ex) when (ct.IsCancellationRequested && IsRetryable(ex))
         {
-            Console.WriteLine($"\nStopped after an I/O error: {ex.Message}");
-            Console.WriteLine("The last successful checkpoint is retained.");
+            output.Line($"Stopped after an I/O error: {ex.Message}. The last successful checkpoint is retained.", ConsoleColor.Yellow);
             return 130;
         }
-        finally { _downloading = false; }
     }
 
     private static bool IsRetryable(Exception ex) => ex is HttpRequestException or IOException or
         UnauthorizedAccessException or TimeoutException or OperationCanceledException or RetryDownloadException;
 
     // Returns true only after the final file has been committed and its job removed.
-    private static async Task<bool> AttemptAsync(DownloadJob job, StateStore store, CancellationToken ct)
+    private static async Task<bool> AttemptAsync(DownloadJob job, StateStore store, TransferOutput output, CancellationToken ct)
     {
         Directory.CreateDirectory(job.DirectoryPath);
         Directory.CreateDirectory(job.PartDirectory);
@@ -425,7 +399,7 @@ internal static class Program
             if (file.Length < job.DurableBytes ||
                 (job.TotalBytes is long expected && job.DurableBytes > expected))
             {
-                Console.WriteLine("The partial file is shorter than its checkpoint or inconsistent. Restarting safely.");
+                output.Line("The partial file is shorter than its checkpoint or inconsistent. Restarting safely.");
                 Reset(job, store, file);
             }
             if (file.Length > job.DurableBytes)
@@ -445,10 +419,10 @@ internal static class Program
             {
                 if (job.DurableBytes > 0 && !HasIdentity(job))
                 {
-                    Console.WriteLine("Server supplied no file validator. Restarting rather than combining unverifiable versions.");
+                    output.Line("Server supplied no file validator. Restarting rather than combining unverifiable versions.");
                     Reset(job, store, file);
                 }
-                if (!await TransferAsync(job, store, file, ct)) return false;
+                if (!await TransferAsync(job, store, file, output, ct)) return false;
             }
         }
 
@@ -465,7 +439,7 @@ internal static class Program
     }
 
     private static async Task<bool> TransferAsync(DownloadJob job, StateStore store,
-        FileStream file, CancellationToken ct)
+        FileStream file, TransferOutput output, CancellationToken ct)
     {
         long offset = job.DurableBytes;
         var reply = await SendAsync(job, offset, ct);
@@ -474,7 +448,7 @@ internal static class Program
 
         if (status == 416 && offset > 0)
         {
-            Console.WriteLine("Server rejected the saved byte range. Restarting safely.");
+            output.Line("Server rejected the saved byte range. Restarting safely.");
             Reset(job, store, file);
             return false;
         }
@@ -516,7 +490,7 @@ internal static class Program
             if (offset > 0 && (!SameIdentity(job, hubIdentity, etag, modified) ||
                 (job.TotalBytes is long previousTotal && previousTotal != total)))
             {
-                Console.WriteLine("Remote file identity or size changed. Restarting to avoid a corrupt file.");
+                output.Line("Remote file identity or size changed. Restarting to avoid a corrupt file.");
                 Reset(job, store, file);
                 return false;
             }
@@ -527,7 +501,7 @@ internal static class Program
         {
             if (offset > 0)
             {
-                Console.WriteLine("Server returned HTTP 200 instead of a partial response. Restarting from byte zero.");
+                output.Line("Server returned HTTP 200 instead of a partial response. Restarting from byte zero.");
                 Reset(job, store, file);
                 offset = 0;
             }
@@ -545,15 +519,15 @@ internal static class Program
         job.ReadyToCommit = false;
         store.Save(job); // Persist representation metadata before writing any bytes.
 
-        if (offset > 0) Console.WriteLine($"Resuming at {Amount(offset)} (byte {offset:N0}).");
-        else if (totalSize is long fullSize) Console.WriteLine($"File size: {Amount(fullSize)}");
-        else Console.WriteLine("File size is not provided by the server.");
+        if (offset > 0) output.Line($"Resuming at {Amount(offset)} (byte {offset:N0}).");
+        else if (totalSize is long fullSize) output.Line($"File size: {Amount(fullSize)}");
+        else output.Line("File size is not provided by the server.");
 
         byte[] buffer = new byte[BufferSize];
         long safePosition = offset;
         var clock = Stopwatch.StartNew();
         TimeSpan lastCheckpoint = clock.Elapsed;
-        var progress = new ProgressDisplay(offset, totalSize);
+        var progress = new ProgressDisplay(offset, totalSize, output);
         try
         {
             using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -610,7 +584,7 @@ internal static class Program
                 try { Checkpoint(job, store, file, safePosition); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    Console.WriteLine($"Could not flush the latest data: {ex.Message}. The previous checkpoint will be used.");
+                    output.Line($"Could not flush the latest data: {ex.Message}. The previous checkpoint will be used.");
                 }
             }
         }
@@ -724,7 +698,7 @@ internal static class Program
         ? $"{bytes / 1048576.0:F2} MiB" : bytes >= 1024 ? $"{bytes / 1024.0:F2} KiB" : $"{bytes} B";
     private static double Percent(long done, long total) => total == 0 ? 100 : Math.Clamp(100.0 * done / total, 0, 100);
 
-    private sealed class ProgressDisplay(long initial, long? total)
+    private sealed class ProgressDisplay(long initial, long? total, TransferOutput output)
     {
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private long _previous = initial;
@@ -735,7 +709,7 @@ internal static class Program
         {
             TimeSpan elapsed = _clock.Elapsed;
             double seconds = (elapsed - _last).TotalSeconds;
-            if (!force && seconds < 1) return;
+            if (!force && seconds < (output.IsParallel ? 5 : 1)) return;
             if (seconds >= .1)
             {
                 double instant = (done - _previous) / seconds;
@@ -743,17 +717,41 @@ internal static class Program
             }
             _previous = done;
             _last = elapsed;
+            string speed = $"{_speed / 1048576:F1} MiB/s";
             string line = total is long size
-                ? $"{Percent(done, size),6:F1}% | {Amount(done)} / {Amount(size)} | {_speed / 1048576:F1} MiB/s | ETA {Eta(size - done, _speed)}"
-                : $"{Amount(done)} | {_speed / 1048576:F1} MiB/s";
-            if (Console.IsOutputRedirected) Console.WriteLine(line);
+                ? $"{Percent(done, size),6:F1}% | {Amount(done)} / {Amount(size)} | {speed} | ETA {Eta(size - done, _speed)}"
+                : $"{Amount(done)} | {speed}";
+            if (!Ui.IsTerminal)
+            {
+                output.Line(line);
+                return;
+            }
+
+            int available = Ui.Width - output.PrefixWidth - 1;
+            if (total is long known)
+            {
+                double percent = Percent(done, known);
+                string withBar = $"{Ui.Bar(percent)} {line}";
+                if (withBar.Length <= available) line = withBar;
+                else if (line.Length > available) line = $"{percent:F1}%  {Amount(done)}  {speed}";
+            }
+            if (output.IsParallel || line.Length > available)
+            {
+                End();
+                output.Line(line, ConsoleColor.Cyan);
+            }
             else
             {
-                _width = Math.Max(_width, line.Length);
-                Console.Write("\r" + line.PadRight(_width));
+                _width = Math.Min(available, Math.Max(_width, line.Length));
+                Ui.Write("\r" + line.PadRight(_width), ConsoleColor.Cyan);
             }
         }
-        public void End() { if (_width > 0) Console.WriteLine(); }
+        public void End()
+        {
+            if (_width == 0) return;
+            Console.WriteLine();
+            _width = 0;
+        }
         private static string Eta(long remaining, double speed)
         {
             if (remaining <= 0) return "00:00:00";
