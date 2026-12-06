@@ -1,0 +1,14 @@
+# Visual Studio / .NET
+.vs/
+[Bb]in/
+[Oo]bj/
+[Tt]est[Rr]esults/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Generated distributions and download payloads
+publish/
+.download-state/
+*.part
