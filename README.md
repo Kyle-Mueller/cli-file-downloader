@@ -1,16 +1,16 @@
-# File Downloader
+# cli-file-downloader
 
 A Windows console application for large, resumable HTTP(S) downloads, including Hugging Face GGUF and Strata models. Targets .NET 11 (`net11.0-windows`) with no third-party NuGet dependencies.
 
 ## Getting started
 
-Install the .NET 11 SDK and a Visual Studio version that supports .NET 11 and `.slnx` solutions. Open `File-Downloader.slnx`, select `FileDownloader`, and press Ctrl+F5.
+Install the .NET 11 SDK and a Visual Studio version that supports .NET 11 and `.slnx` solutions. Open `cli-file-downloader.slnx`, select `cli-file-downloader`, and press Ctrl+F5.
 
 Alternatively, from the repository root in PowerShell:
 
 ```powershell
-dotnet build .\File-Downloader.slnx
-dotnet run --project .\FileDownloader\FileDownloader.csproj
+dotnet build .\cli-file-downloader.slnx
+dotnet run --project .\cli-file-downloader\cli-file-downloader.csproj
 ```
 
 ## Download a model
@@ -42,10 +42,10 @@ The downloader verifies range continuity, size, and available remote file identi
 ## Publish a standalone Windows EXE
 
 ```powershell
-dotnet publish .\FileDownloader\FileDownloader.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish
+dotnet publish .\cli-file-downloader\cli-file-downloader.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish
 ```
 
-Run `publish\FileDownloader.exe`. The published executable includes its .NET runtime. The download state is independent of the application's installation directory.
+Run `publish\cli-file-downloader.exe`. The published executable includes its .NET runtime. The download state is independent of the application's installation directory.
 
 ## Verification
 

@@ -1,0 +1,691 @@
+#nullable enable
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+
+// Resilient Downloader - .NET 11, Windows. No NuGet dependencies.
+internal static class Program
+{
+    private const int BufferSize = 1024 * 1024;
+    private const long CheckpointBytes = 32L * 1024 * 1024;
+    private static readonly TimeSpan CheckpointInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan NetworkTimeout = TimeSpan.FromSeconds(30);
+    private static readonly CancellationTokenSource Shutdown = new();
+    private static volatile bool _downloading;
+
+    private static readonly HttpClient Http = new(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false, // Refresh signed CDN URLs on every attempt.
+        AutomaticDecompression = DecompressionMethods.None,
+        ConnectTimeout = TimeSpan.FromSeconds(15),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+    }) { Timeout = Timeout.InfiniteTimeSpan };
+
+    public static async Task<int> Main()
+    {
+        Console.CancelKeyPress += (_, e) =>
+        {
+            if (!_downloading) return;
+            e.Cancel = true;
+            Shutdown.Cancel();
+        };
+        try
+        {
+            string root = Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData),
+                "ResilientDownloader", ".download-state");
+            var store = new StateStore(root);
+            Directory.CreateDirectory(root);
+            // Prevent two copies from writing to the same partial files.
+            using var instanceLock = new FileStream(Path.Combine(root, "instance.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+            Console.WriteLine("Resilient Downloader | .NET 11");
+            Console.WriteLine($"State directory: {root}");
+            while (!Shutdown.IsCancellationRequested)
+            {
+                var jobs = store.Load();
+                Console.WriteLine("\n=== Unfinished downloads ===");
+                if (jobs.Count == 0) Console.WriteLine("No unfinished downloads.");
+                for (int i = 0; i < jobs.Count; i++)
+                {
+                    var job = jobs[i];
+                    Console.WriteLine($"[{i + 1}] {job.FileName} - {Amount(job.DurableBytes)}" +
+                        (job.TotalBytes is long total ? $" / {Amount(total)} ({Percent(job.DurableBytes, total):F1}%)" : ""));
+                    Console.WriteLine($"    {job.FinalPath}");
+                    if (job.ReadyToCommit) Console.WriteLine("    Downloaded; awaiting final rename.");
+                }
+                Console.WriteLine("\n[N] New download  [A] Resume all  [Q] Quit");
+                Console.Write("Select: ");
+                string? input = Console.ReadLine()?.Trim();
+                if (input is null || input.Equals("Q", StringComparison.OrdinalIgnoreCase)) break;
+
+                if (input.Equals("N", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        var job = CreateJob(store, jobs);
+                        if (job is not null) await RunDownloadAsync(job, store);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                        or NotSupportedException)
+                    {
+                        Console.WriteLine($"Could not create download: {ex.Message}");
+                    }
+                }
+                else if (input.Equals("A", StringComparison.OrdinalIgnoreCase))
+                {
+                    foreach (var job in jobs)
+                    {
+                        if (Shutdown.IsCancellationRequested) break;
+                        await RunDownloadAsync(job, store);
+                    }
+                }
+                else if (int.TryParse(input, out int index) && index >= 1 && index <= jobs.Count)
+                {
+                    await RunDownloadAsync(jobs[index - 1], store);
+                }
+                else Console.WriteLine("Invalid selection.");
+            }
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"Could not open local download state. Is another instance running?\n{ex.Message}");
+            return 1;
+        }
+        finally { Http.Dispose(); }
+    }
+
+    private static DownloadJob? CreateJob(StateStore store, List<DownloadJob> jobs)
+    {
+        Console.Write("File URL: ");
+        string? text = Console.ReadLine()?.Trim();
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
+            !string.IsNullOrEmpty(uri.UserInfo))
+        {
+            Console.WriteLine("Enter an HTTP or HTTPS URL without embedded credentials.");
+            return null;
+        }
+        uri = NormalizeUrl(uri);
+        string fileName = Uri.UnescapeDataString(uri.Segments.LastOrDefault() ?? "");
+        if (!ValidFileName(fileName))
+        {
+            Console.Write("Local file name: ");
+            fileName = Console.ReadLine()?.Trim() ?? "";
+            if (!ValidFileName(fileName))
+            {
+                Console.WriteLine("Invalid Windows file name.");
+                return null;
+            }
+        }
+        Console.Write("Destination folder: ");
+        string? directory = Console.ReadLine()?.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(directory)) return null;
+        directory = Environment.ExpandEnvironmentVariables(directory);
+        if (!Path.IsPathFullyQualified(directory))
+        {
+            Console.WriteLine("Enter an absolute folder path, such as Z:\\AI\\GPT\\models.");
+            return null;
+        }
+        directory = Path.GetFullPath(directory);
+        var job = new DownloadJob
+        {
+            Id = Guid.NewGuid().ToString("N"), Url = uri.AbsoluteUri,
+            DirectoryPath = directory, FileName = fileName, CreatedUtc = DateTimeOffset.UtcNow
+        };
+        var existing = jobs.FirstOrDefault(j => string.Equals(j.FinalPath, job.FinalPath,
+            StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            Console.WriteLine("A saved download already targets this file. Select it from the menu instead.");
+            return null;
+        }
+        if (File.Exists(job.FinalPath))
+        {
+            Console.WriteLine("The destination file already exists. It will not be overwritten.");
+            return null;
+        }
+        // Persist the job before touching the destination (which may be offline).
+        store.Save(job);
+        Console.WriteLine($"Download URL: {job.Url}");
+        return job;
+    }
+
+    private static Uri NormalizeUrl(Uri uri)
+    {
+        var builder = new UriBuilder(uri) { Fragment = "" };
+        if (IsHub(uri))
+        {
+            string[] parts = uri.AbsolutePath.Split('/');
+            int kindOffset = parts.Length > 1 && (parts[1] is "datasets" or "spaces") ? 1 : 0;
+            int marker = 3 + kindOffset;
+            if (parts.Length > marker + 2 && parts[marker] == "blob")
+            {
+                parts[marker] = "resolve";
+                builder.Path = string.Join('/', parts);
+            }
+        }
+        return builder.Uri;
+    }
+
+    private static bool IsHttp(Uri uri) => uri.Scheme is "http" or "https";
+    private static bool IsHub(Uri uri) => uri.Scheme == "https" && uri.IsDefaultPort &&
+        uri.Host.Equals("huggingface.co", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ValidFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name is "." or ".." || name.EndsWith('.') ||
+            name.EndsWith(' ') || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            name.Contains('/') || name.Contains('\\')) return false;
+        string first = name.Split('.')[0].TrimEnd().ToUpperInvariant();
+        if (first is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$") return false;
+        return !(first.Length == 4 && (first.StartsWith("COM") || first.StartsWith("LPT")) &&
+            "0123456789\u00b9\u00b2\u00b3".Contains(first[3]));
+    }
+
+    private static async Task RunDownloadAsync(DownloadJob job, StateStore store)
+    {
+        CancellationToken ct = Shutdown.Token;
+        _downloading = true;
+        Console.WriteLine($"\nDownloading {job.FileName}");
+        Console.WriteLine($"Destination: {job.FinalPath}");
+        Console.WriteLine("Press Ctrl+C to save progress and exit. Temporary failures retry indefinitely.");
+        int failures = 0;
+        try
+        {
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                long before = job.DurableBytes;
+                try
+                {
+                    if (await AttemptAsync(job, store, ct))
+                    {
+                        Console.WriteLine($"\nCompleted: {job.FinalPath}");
+                        return;
+                    }
+                    // A valid short range or a safe restart, not a network failure.
+                    failures = 0;
+                }
+                catch (StopDownloadException ex)
+                {
+                    Console.WriteLine($"\nDownload paused: {ex.Message}");
+                    Console.WriteLine("The saved job remains in the menu.");
+                    return;
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested && IsRetryable(ex))
+                {
+                    if (job.DurableBytes > before) failures = 0;
+                    failures = Math.Min(failures + 1, 6);
+                    TimeSpan delay = TimeSpan.FromSeconds(Math.Min(60, 1 << failures));
+                    if (ex is RetryDownloadException retry && retry.RetryAfter is TimeSpan after && after > delay)
+                        delay = after > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : after;
+                    Console.WriteLine($"\n[{DateTime.Now:HH:mm:ss}] {ex.Message}");
+                    Console.WriteLine($"Saved: {Amount(job.DurableBytes)}. Retrying in {delay.TotalSeconds:F0}s...");
+                    await Task.Delay(delay, ct);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            Console.WriteLine($"\nStopped. Last saved checkpoint: {Amount(job.DurableBytes)}.");
+            Console.WriteLine("Run the program again and select this download to resume.");
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested && IsRetryable(ex))
+        {
+            Console.WriteLine($"\nStopped after an I/O error: {ex.Message}");
+            Console.WriteLine("The last successful checkpoint is retained.");
+        }
+        finally { _downloading = false; }
+    }
+
+    private static bool IsRetryable(Exception ex) => ex is HttpRequestException or IOException or
+        UnauthorizedAccessException or TimeoutException or OperationCanceledException or RetryDownloadException;
+
+    // Returns true only after the final file has been committed and its job removed.
+    private static async Task<bool> AttemptAsync(DownloadJob job, StateStore store, CancellationToken ct)
+    {
+        Directory.CreateDirectory(job.DirectoryPath);
+        Directory.CreateDirectory(job.PartDirectory);
+        if (File.Exists(job.FinalPath))
+        {
+            // Recover from a crash after the rename, before deleting the JSON state.
+            if (job.ReadyToCommit && !File.Exists(job.PartPath) && job.TotalBytes is long total &&
+                new FileInfo(job.FinalPath).Length == total)
+            {
+                store.Delete(job);
+                return true;
+            }
+            throw new StopDownloadException("The final file already exists. Move it elsewhere before resuming; it will not be overwritten.");
+        }
+
+        await using (var file = new FileStream(job.PartPath, new FileStreamOptions
+        {
+            Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.Read,
+            BufferSize = 1, Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+        }))
+        {
+            // The JSON records only data flushed to disk. Discard any uncommitted tail
+            // after power loss, or restart if the previously committed prefix is missing.
+            if (file.Length < job.DurableBytes ||
+                (job.TotalBytes is long expected && job.DurableBytes > expected))
+            {
+                Console.WriteLine("The partial file is shorter than its checkpoint or inconsistent. Restarting safely.");
+                Reset(job, store, file);
+            }
+            if (file.Length > job.DurableBytes)
+            {
+                file.SetLength(job.DurableBytes);
+                file.Flush(flushToDisk: true);
+            }
+            file.Position = job.DurableBytes;
+
+            if (job.TotalBytes is long size && size == job.DurableBytes)
+            {
+                // All advertised bytes were durably written, including a zero-byte file.
+                job.ReadyToCommit = true;
+                store.Save(job);
+            }
+            else
+            {
+                if (job.DurableBytes > 0 && !HasIdentity(job))
+                {
+                    Console.WriteLine("Server supplied no file validator. Restarting rather than combining unverifiable versions.");
+                    Reset(job, store, file);
+                }
+                if (!await TransferAsync(job, store, file, ct)) return false;
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        // Close the file before the same-volume rename (important on Windows).
+        // Never overwrite an existing model, even if it appeared during the transfer.
+        try { File.Move(job.PartPath, job.FinalPath, overwrite: false); }
+        catch (IOException) when (File.Exists(job.FinalPath) && File.Exists(job.PartPath))
+        {
+            throw new StopDownloadException("The final file appeared during download. Move it elsewhere and resume to finalize.");
+        }
+        store.Delete(job);
+        return true;
+    }
+
+    private static async Task<bool> TransferAsync(DownloadJob job, StateStore store,
+        FileStream file, CancellationToken ct)
+    {
+        long offset = job.DurableBytes;
+        var reply = await SendAsync(job, offset, ct);
+        using var response = reply.Response;
+        int status = (int)response.StatusCode;
+
+        if (status == 416 && offset > 0)
+        {
+            Console.WriteLine("Server rejected the saved byte range. Restarting safely.");
+            Reset(job, store, file);
+            return false;
+        }
+        if (status is 408 or 425 or 429 || status >= 500 && status <= 599)
+        {
+            var retry = response.Headers.RetryAfter;
+            TimeSpan? delay = retry?.Delta;
+            if (delay is null && retry?.Date is DateTimeOffset date) delay = date - DateTimeOffset.UtcNow;
+            throw new RetryDownloadException($"HTTP {status} {response.ReasonPhrase}", delay);
+        }
+        if (status is not (200 or 206))
+        {
+            string hint = status is 401 or 403 ? " Check access rights; for a private/gated Hugging Face model, set HF_TOKEN." : "";
+            throw new StopDownloadException($"HTTP {status} {response.ReasonPhrase}.{hint}");
+        }
+        if (response.Content.Headers.ContentEncoding.Any(e => !e.Equals("identity", StringComparison.OrdinalIgnoreCase)))
+            throw new StopDownloadException("The server returned compressed HTTP content despite requesting identity encoding. Unsafe to resume.");
+        if (IsHub(new Uri(job.Url)) && response.Content.Headers.ContentType?.MediaType == "text/html" &&
+            !job.FileName.EndsWith(".html", StringComparison.OrdinalIgnoreCase) &&
+            !job.FileName.EndsWith(".htm", StringComparison.OrdinalIgnoreCase))
+            throw new StopDownloadException("Hugging Face returned HTML instead of the requested file. Check the URL and permissions.");
+
+        string? etag = response.Headers.ETag is { IsWeak: false } tag ? tag.ToString() : null;
+        DateTimeOffset? modified = response.Content.Headers.LastModified;
+        string? hubIdentity = reply.HubIdentity;
+        long? totalSize;
+        long? endExclusive;
+
+        if (status == 206)
+        {
+            var range = response.Content.Headers.ContentRange;
+            if (range is null || !range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) ||
+                range.From != offset || range.To is not long last || range.Length is not long total ||
+                last < offset || last >= total)
+                throw new StopDownloadException("Invalid Content-Range from server. No unverified bytes were appended.");
+            long count = last - offset + 1;
+            if (response.Content.Headers.ContentLength is long length && length != count)
+                throw new StopDownloadException("Content-Length does not match Content-Range.");
+            if (offset > 0 && (!SameIdentity(job, hubIdentity, etag, modified) ||
+                (job.TotalBytes is long previousTotal && previousTotal != total)))
+            {
+                Console.WriteLine("Remote file identity or size changed. Restarting to avoid a corrupt file.");
+                Reset(job, store, file);
+                return false;
+            }
+            totalSize = total;
+            endExclusive = last + 1;
+        }
+        else
+        {
+            if (offset > 0)
+            {
+                Console.WriteLine("Server returned HTTP 200 instead of a partial response. Restarting from byte zero.");
+                Reset(job, store, file);
+                offset = 0;
+            }
+            totalSize = response.Content.Headers.ContentLength;
+            endExclusive = totalSize;
+        }
+
+        if (offset == 0)
+        {
+            job.HubIdentity = hubIdentity;
+            job.StrongETag = etag;
+            job.LastModified = modified;
+        }
+        job.TotalBytes = totalSize;
+        job.ReadyToCommit = false;
+        store.Save(job); // Persist representation metadata before writing any bytes.
+
+        if (offset > 0) Console.WriteLine($"Resuming at {Amount(offset)} (byte {offset:N0}).");
+        else if (totalSize is long fullSize) Console.WriteLine($"File size: {Amount(fullSize)}");
+        else Console.WriteLine("File size is not provided by the server.");
+
+        byte[] buffer = new byte[BufferSize];
+        long safePosition = offset;
+        var clock = Stopwatch.StartNew();
+        TimeSpan lastCheckpoint = clock.Elapsed;
+        var progress = new ProgressDisplay(offset, totalSize);
+        try
+        {
+            using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readTimeout.CancelAfter(NetworkTimeout);
+            await using Stream source = await response.Content.ReadAsStreamAsync(readTimeout.Token);
+            readTimeout.CancelAfter(Timeout.InfiniteTimeSpan);
+            while (endExclusive is null || safePosition < endExclusive.Value)
+            {
+                ct.ThrowIfCancellationRequested();
+                int wanted = endExclusive is long end
+                    ? (int)Math.Min(buffer.Length, end - safePosition) : buffer.Length;
+                int count;
+                readTimeout.CancelAfter(NetworkTimeout);
+                try { count = await source.ReadAsync(buffer.AsMemory(0, wanted), readTimeout.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException("No download data received for 30 seconds.");
+                }
+                finally { readTimeout.CancelAfter(Timeout.InfiniteTimeSpan); }
+                if (count == 0) break;
+                await file.WriteAsync(buffer.AsMemory(0, count), ct);
+                // Only successfully completed writes are eligible for a checkpoint.
+                safePosition += count;
+                if (safePosition - job.DurableBytes >= CheckpointBytes ||
+                    clock.Elapsed - lastCheckpoint >= CheckpointInterval)
+                {
+                    Checkpoint(job, store, file, safePosition);
+                    lastCheckpoint = clock.Elapsed;
+                }
+                progress.Show(safePosition);
+            }
+            if (endExclusive is long expectedEnd && safePosition != expectedEnd)
+                throw new IOException($"Connection ended early at byte {safePosition:N0}; expected {expectedEnd:N0}.");
+
+            // For a response without a Content-Length, only a clean EOF sets the size.
+            if (job.TotalBytes is null) job.TotalBytes = safePosition;
+            Checkpoint(job, store, file, safePosition);
+            progress.Show(safePosition, force: true);
+            if (safePosition == job.TotalBytes)
+            {
+                job.ReadyToCommit = true;
+                store.Save(job);
+                return true;
+            }
+            return false; // A server may deliver the requested range in smaller pieces.
+        }
+        finally
+        {
+            progress.End();
+            if (safePosition > job.DurableBytes)
+            {
+                // Includes graceful Ctrl+C and broken network connections. Do not use
+                // the canceled network token to flush already received data.
+                try { Checkpoint(job, store, file, safePosition); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Console.WriteLine($"Could not flush the latest data: {ex.Message}. The previous checkpoint will be used.");
+                }
+            }
+        }
+    }
+
+    private static bool HasIdentity(DownloadJob job) => job.HubIdentity is not null ||
+        job.StrongETag is not null || job.LastModified is not null;
+
+    private static bool SameIdentity(DownloadJob job, string? hubIdentity, string? etag, DateTimeOffset? modified)
+    {
+        if (job.HubIdentity is not null && hubIdentity is not null)
+            return string.Equals(job.HubIdentity, hubIdentity, StringComparison.Ordinal);
+        if (job.StrongETag is not null)
+            return string.Equals(job.StrongETag, etag, StringComparison.Ordinal);
+        if (job.LastModified is not null && modified is not null)
+            return job.LastModified.Value == modified.Value;
+        return false;
+    }
+
+    private static async Task<Reply> SendAsync(DownloadJob job, long offset, CancellationToken ct)
+    {
+        Uri original = new(job.Url);
+        Uri current = original;
+        string? hubEtag = null, hubCommit = null;
+        string? token = IsHub(original) ? Environment.GetEnvironmentVariable("HF_TOKEN") : null;
+        for (int redirects = 0; redirects <= 12; redirects++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            request.Headers.UserAgent.ParseAdd("ResilientDownloader/1.0");
+            request.Headers.AcceptEncoding.ParseAdd("identity");
+            if (IsHub(current) && !string.IsNullOrWhiteSpace(token))
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Trim());
+            if (offset > 0)
+            {
+                request.Headers.Range = new RangeHeaderValue(offset, null);
+                // HF's linked ETag is independent of CDN ETags. Verify the Hub identity
+                // separately rather than forwarding it as a CDN If-Range value.
+                if (job.HubIdentity is null)
+                {
+                    if (job.StrongETag is not null && EntityTagHeaderValue.TryParse(job.StrongETag, out var etag))
+                        request.Headers.IfRange = new RangeConditionHeaderValue(etag);
+                    else if (job.LastModified is DateTimeOffset date)
+                        request.Headers.IfRange = new RangeConditionHeaderValue(date);
+                }
+            }
+            using var headerTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            headerTimeout.CancelAfter(NetworkTimeout);
+            HttpResponseMessage response;
+            try { response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerTimeout.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                throw new TimeoutException("Timed out connecting or waiting for response headers.");
+            }
+            if (IsHub(current))
+            {
+                hubEtag ??= Header(response, "X-Linked-Etag");
+                hubCommit ??= Header(response, "X-Repo-Commit");
+            }
+            if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308)
+            {
+                using (response)
+                {
+                    var location = response.Headers.Location;
+                    if (location is null) throw new StopDownloadException("HTTP redirect has no Location header.");
+                    Uri next = location.IsAbsoluteUri ? location : new Uri(current, location);
+                    if (!IsHttp(next) || !string.IsNullOrEmpty(next.UserInfo) ||
+                        (current.Scheme == "https" && next.Scheme != "https"))
+                        throw new StopDownloadException("Refusing an unsafe redirect.");
+                    current = next;
+                    continue;
+                }
+            }
+            string? identity = hubEtag is not null ? "etag:" + hubEtag :
+                hubCommit is not null ? "commit:" + hubCommit : null;
+            return new Reply(response, identity);
+        }
+        throw new StopDownloadException("Too many HTTP redirects.");
+    }
+
+    private static string? Header(HttpResponseMessage response, string name) =>
+        response.Headers.TryGetValues(name, out var values) ? values.FirstOrDefault()?.Trim() : null;
+
+    private static void Checkpoint(DownloadJob job, StateStore store, FileStream file, long safePosition)
+    {
+        // Order matters: flush payload first, then atomically replace the JSON.
+        file.Flush(flushToDisk: true);
+        long previous = job.DurableBytes;
+        job.DurableBytes = safePosition;
+        try { store.Save(job); }
+        catch { job.DurableBytes = previous; throw; }
+    }
+
+    private static void Reset(DownloadJob job, StateStore store, FileStream file)
+    {
+        // First invalidate the old checkpoint. A crash between this and truncation
+        // leaves extra bytes which will be discarded on the next launch.
+        job.DurableBytes = 0;
+        job.TotalBytes = null;
+        job.HubIdentity = null;
+        job.StrongETag = null;
+        job.LastModified = null;
+        job.ReadyToCommit = false;
+        store.Save(job);
+        file.SetLength(0);
+        file.Position = 0;
+        file.Flush(flushToDisk: true);
+    }
+
+    private static string Amount(long bytes) => bytes >= 1024L * 1024 * 1024
+        ? $"{bytes / 1073741824.0:F2} GiB" : bytes >= 1024 * 1024
+        ? $"{bytes / 1048576.0:F2} MiB" : bytes >= 1024 ? $"{bytes / 1024.0:F2} KiB" : $"{bytes} B";
+    private static double Percent(long done, long total) => total == 0 ? 100 : Math.Clamp(100.0 * done / total, 0, 100);
+
+    private sealed class ProgressDisplay(long initial, long? total)
+    {
+        private readonly Stopwatch _clock = Stopwatch.StartNew();
+        private long _previous = initial;
+        private TimeSpan _last;
+        private int _width;
+        private double _speed;
+        public void Show(long done, bool force = false)
+        {
+            TimeSpan elapsed = _clock.Elapsed;
+            double seconds = (elapsed - _last).TotalSeconds;
+            if (!force && seconds < 1) return;
+            if (seconds >= .1)
+            {
+                double instant = (done - _previous) / seconds;
+                _speed = _speed == 0 ? instant : .65 * _speed + .35 * instant;
+            }
+            _previous = done;
+            _last = elapsed;
+            string line = total is long size
+                ? $"{Percent(done, size),6:F1}% | {Amount(done)} / {Amount(size)} | {_speed / 1048576:F1} MiB/s | ETA {Eta(size - done, _speed)}"
+                : $"{Amount(done)} | {_speed / 1048576:F1} MiB/s";
+            if (Console.IsOutputRedirected) Console.WriteLine(line);
+            else
+            {
+                _width = Math.Max(_width, line.Length);
+                Console.Write("\r" + line.PadRight(_width));
+            }
+        }
+        public void End() { if (_width > 0) Console.WriteLine(); }
+        private static string Eta(long remaining, double speed)
+        {
+            if (remaining <= 0) return "00:00:00";
+            if (speed <= 0) return "--:--:--";
+            double seconds = remaining / speed;
+            if (seconds > 365 * 86400) return ">1 year";
+            var t = TimeSpan.FromSeconds(seconds);
+            return $"{(int)t.TotalHours:00}:{t.Minutes:00}:{t.Seconds:00}";
+        }
+    }
+
+    private sealed record Reply(HttpResponseMessage Response, string? HubIdentity);
+    private sealed class StopDownloadException(string message) : Exception(message) { }
+    private sealed class RetryDownloadException(string message, TimeSpan? retryAfter) : Exception(message)
+    {
+        public TimeSpan? RetryAfter { get; } = retryAfter;
+    }
+
+    private sealed class DownloadJob
+    {
+        public string Id { get; set; } = "";
+        public string Url { get; set; } = "";
+        public string DirectoryPath { get; set; } = "";
+        public string FileName { get; set; } = "";
+        public DateTimeOffset CreatedUtc { get; set; }
+        public long DurableBytes { get; set; }
+        public long? TotalBytes { get; set; }
+        public string? StrongETag { get; set; }
+        public DateTimeOffset? LastModified { get; set; }
+        public string? HubIdentity { get; set; }
+        public bool ReadyToCommit { get; set; }
+        [JsonIgnore] public string FinalPath => Path.Combine(DirectoryPath, FileName);
+        [JsonIgnore] public string PartDirectory => Path.Combine(DirectoryPath, ".download-state");
+        [JsonIgnore] public string PartPath => Path.Combine(PartDirectory, Id + ".part");
+    }
+
+    private sealed class StateStore(string directory)
+    {
+        private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+        private string StatePath(DownloadJob job) => Path.Combine(directory, job.Id + ".json");
+        public void Save(DownloadJob job)
+        {
+            string path = StatePath(job);
+            string temp = path + ".tmp";
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, job, JsonOptions);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+        public void Delete(DownloadJob job) => File.Delete(StatePath(job));
+        public List<DownloadJob> Load()
+        {
+            var jobs = new List<DownloadJob>();
+            foreach (string path in Directory.EnumerateFiles(directory, "*.json"))
+            {
+                try
+                {
+                    using var stream = File.OpenRead(path);
+                    var job = JsonSerializer.Deserialize<DownloadJob>(stream, JsonOptions);
+                    if (job is null || !Guid.TryParseExact(job.Id, "N", out _) ||
+                        !string.Equals(Path.GetFileNameWithoutExtension(path), job.Id, StringComparison.OrdinalIgnoreCase) ||
+                        !Uri.TryCreate(job.Url, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
+                        !string.IsNullOrEmpty(uri.UserInfo) || !Path.IsPathFullyQualified(job.DirectoryPath) ||
+                        !ValidFileName(job.FileName) || job.DurableBytes < 0 || job.TotalBytes is < 0 ||
+                        (job.ReadyToCommit && job.TotalBytes != job.DurableBytes))
+                        throw new JsonException("Invalid download state.");
+                    jobs.Add(job);
+                }
+                catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    Console.WriteLine($"Skipping unreadable state {Path.GetFileName(path)}: {ex.Message}");
+                }
+            }
+            return jobs.OrderBy(j => j.CreatedUtc).ToList();
+        }
+    }
+}

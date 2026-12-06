@@ -4,7 +4,7 @@
     <TargetFramework>net11.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyName>FileDownloader</AssemblyName>
-    <RootNamespace>FileDownloader</RootNamespace>
+    <AssemblyName>cli-file-downloader</AssemblyName>
+    <RootNamespace>CliFileDownloader</RootNamespace>
   </PropertyGroup>
 </Project>
