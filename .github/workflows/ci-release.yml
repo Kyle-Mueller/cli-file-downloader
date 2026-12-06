@@ -1,0 +1,91 @@
+name: CI and draft release
+
+on:
+  push:
+    branches: [development, main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Windows x64 AOT
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+          dotnet-quality: ga
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Publish Native AOT
+        shell: pwsh
+        run: |
+          dotnet publish ./cli-file-downloader/cli-file-downloader.csproj -c Release -r win-x64 --self-contained true -o ./publish -p:Version=0.1.${{ github.run_number }} -p:ContinuousIntegrationBuild=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path ./publish/cli-file-downloader.exe)) { throw 'Native executable was not produced' }
+      - name: Test executable and interrupted-download recovery
+        shell: pwsh
+        run: python ./tests/smoke.py ./publish/cli-file-downloader.exe
+      - name: Prepare executable and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path ./dist -Force | Out-Null
+          Copy-Item ./publish/cli-file-downloader.exe ./dist/
+          $hash = (Get-FileHash ./dist/cli-file-downloader.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  cli-file-downloader.exe" | Set-Content -Encoding ascii ./dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-file-downloader-win-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  draft-release:
+    name: Prepare draft GitHub release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli-file-downloader-win-x64
+          path: dist
+      - name: Verify SHA256
+        working-directory: dist
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Create unpublished release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v0.1.${{ github.run_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if release="$(gh release view "$TAG" --json isDraft,targetCommitish,assets 2>/dev/null)"; then
+            # Never overwrite a published release or human-edited draft notes.
+            if ! jq -e --arg sha "$GITHUB_SHA" '.targetCommitish == $sha' <<< "$release" >/dev/null; then
+              echo "Existing release points to a different target; refusing to modify it."
+              exit 1
+            fi
+            if jq -e '[.assets[].name] | (index("cli-file-downloader.exe") != null) and (index("SHA256SUMS.txt") != null)' <<< "$release" >/dev/null; then
+              echo "Release already contains both assets. Leaving it unchanged."
+              exit 0
+            fi
+            echo "Existing release is incomplete. Inspect it; delete the incomplete draft before rerunning."
+            exit 1
+          fi
+          gh release create "$TAG" dist/cli-file-downloader.exe dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --draft --title "$TAG" --generate-notes
+          echo "Draft created: $TAG. A human must review the notes and publish it."
