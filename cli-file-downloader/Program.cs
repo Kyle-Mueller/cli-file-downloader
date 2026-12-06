@@ -30,8 +30,13 @@ internal static class Program
         PooledConnectionLifetime = TimeSpan.FromMinutes(2)
     }) { Timeout = Timeout.InfiniteTimeSpan };
 
-    public static async Task<int> Main()
+    public static async Task<int> Main(string[] args)
     {
+        if (args.Length == 1 && args[0] is "--help" or "-h" or "help")
+        {
+            PrintUsage();
+            return 0;
+        }
         Console.CancelKeyPress += (_, e) =>
         {
             if (!_downloading) return;
@@ -43,11 +48,23 @@ internal static class Program
             string root = Path.Combine(Environment.GetFolderPath(
                 Environment.SpecialFolder.LocalApplicationData),
                 "ResilientDownloader", ".download-state");
+            string? customState = Environment.GetEnvironmentVariable("CLI_FILE_DOWNLOADER_STATE_DIR");
+            if (!string.IsNullOrWhiteSpace(customState))
+            {
+                if (!Path.IsPathFullyQualified(customState))
+                {
+                    Console.Error.WriteLine("CLI_FILE_DOWNLOADER_STATE_DIR must be an absolute path.");
+                    return 2;
+                }
+                root = Path.GetFullPath(customState);
+            }
             var store = new StateStore(root);
             Directory.CreateDirectory(root);
             // Prevent two copies from writing to the same partial files.
             using var instanceLock = new FileStream(Path.Combine(root, "instance.lock"),
                 FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+            if (args.Length != 0) return await RunCommandAsync(args, store);
 
             Console.WriteLine("Resilient Downloader | .NET 11");
             Console.WriteLine($"State directory: {root}");
@@ -106,10 +123,69 @@ internal static class Program
         finally { Http.Dispose(); }
     }
 
-    private static DownloadJob? CreateJob(StateStore store, List<DownloadJob> jobs)
+    private static void PrintUsage()
     {
-        Console.Write("File URL: ");
-        string? text = Console.ReadLine()?.Trim();
+        Console.WriteLine("cli-file-downloader [command]");
+        Console.WriteLine("  (no arguments)                 Interactive download manager");
+        Console.WriteLine("  download <url> <directory>     Start or resume the same download");
+        Console.WriteLine("  list                          List unfinished download IDs and paths");
+        Console.WriteLine("  resume <job-id|all>            Resume saved jobs without prompting");
+        Console.WriteLine("  --help                        Show this help");
+        Console.WriteLine("Exit codes: 0 = success, 1 = failed/paused, 2 = invalid arguments, 130 = interrupted.");
+    }
+
+    private static async Task<int> RunCommandAsync(string[] args, StateStore store)
+    {
+        var jobs = store.Load();
+        if (args.Length == 1 && args[0].Equals("list", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var job in jobs)
+                Console.WriteLine($"{job.Id}\t{job.DurableBytes}\t{job.TotalBytes?.ToString() ?? "-"}\t{job.FinalPath}");
+            return 0;
+        }
+        if (args.Length == 3 && args[0].Equals("download", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var job = CreateJob(store, jobs, args[1], args[2], nonInteractive: true);
+                return job is null ? 1 : await RunDownloadAsync(job, store);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 1;
+            }
+        }
+        if (args.Length == 2 && args[0].Equals("resume", StringComparison.OrdinalIgnoreCase))
+        {
+            if (args[1].Equals("all", StringComparison.OrdinalIgnoreCase))
+            {
+                int result = 0;
+                foreach (var job in jobs)
+                {
+                    int code = await RunDownloadAsync(job, store);
+                    if (code == 130) return code;
+                    if (code != 0) result = 1;
+                }
+                return result;
+            }
+            var selected = jobs.FirstOrDefault(j => j.Id.Equals(args[1], StringComparison.OrdinalIgnoreCase));
+            if (selected is null)
+            {
+                Console.Error.WriteLine("Download ID not found. Use the list command.");
+                return 2;
+            }
+            return await RunDownloadAsync(selected, store);
+        }
+        PrintUsage();
+        return 2;
+    }
+
+    private static DownloadJob? CreateJob(StateStore store, List<DownloadJob> jobs,
+        string? inputUrl = null, string? inputDirectory = null, bool nonInteractive = false)
+    {
+        if (!nonInteractive) Console.Write("File URL: ");
+        string? text = nonInteractive ? inputUrl?.Trim() : Console.ReadLine()?.Trim();
         if (string.IsNullOrWhiteSpace(text)) return null;
         if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
             !string.IsNullOrEmpty(uri.UserInfo))
@@ -121,6 +197,11 @@ internal static class Program
         string fileName = Uri.UnescapeDataString(uri.Segments.LastOrDefault() ?? "");
         if (!ValidFileName(fileName))
         {
+            if (nonInteractive)
+            {
+                Console.Error.WriteLine("The URL must end in a valid Windows file name.");
+                return null;
+            }
             Console.Write("Local file name: ");
             fileName = Console.ReadLine()?.Trim() ?? "";
             if (!ValidFileName(fileName))
@@ -129,8 +210,8 @@ internal static class Program
                 return null;
             }
         }
-        Console.Write("Destination folder: ");
-        string? directory = Console.ReadLine()?.Trim().Trim('"');
+        if (!nonInteractive) Console.Write("Destination folder: ");
+        string? directory = (nonInteractive ? inputDirectory : Console.ReadLine())?.Trim().Trim('"');
         if (string.IsNullOrWhiteSpace(directory)) return null;
         directory = Environment.ExpandEnvironmentVariables(directory);
         if (!Path.IsPathFullyQualified(directory))
@@ -148,7 +229,9 @@ internal static class Program
             StringComparison.OrdinalIgnoreCase));
         if (existing is not null)
         {
-            Console.WriteLine("A saved download already targets this file. Select it from the menu instead.");
+            if (nonInteractive && string.Equals(existing.Url, job.Url, StringComparison.Ordinal))
+                return existing;
+            Console.WriteLine("A saved download already targets this file. Resume the existing job instead.");
             return null;
         }
         if (File.Exists(job.FinalPath))
@@ -194,7 +277,7 @@ internal static class Program
             "0123456789\u00b9\u00b2\u00b3".Contains(first[3]));
     }
 
-    private static async Task RunDownloadAsync(DownloadJob job, StateStore store)
+    private static async Task<int> RunDownloadAsync(DownloadJob job, StateStore store)
     {
         CancellationToken ct = Shutdown.Token;
         _downloading = true;
@@ -213,7 +296,7 @@ internal static class Program
                     if (await AttemptAsync(job, store, ct))
                     {
                         Console.WriteLine($"\nCompleted: {job.FinalPath}");
-                        return;
+                        return 0;
                     }
                     // A valid short range or a safe restart, not a network failure.
                     failures = 0;
@@ -222,7 +305,7 @@ internal static class Program
                 {
                     Console.WriteLine($"\nDownload paused: {ex.Message}");
                     Console.WriteLine("The saved job remains in the menu.");
-                    return;
+                    return 1;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested && IsRetryable(ex))
                 {
@@ -241,11 +324,13 @@ internal static class Program
         {
             Console.WriteLine($"\nStopped. Last saved checkpoint: {Amount(job.DurableBytes)}.");
             Console.WriteLine("Run the program again and select this download to resume.");
+            return 130;
         }
         catch (Exception ex) when (ct.IsCancellationRequested && IsRetryable(ex))
         {
             Console.WriteLine($"\nStopped after an I/O error: {ex.Message}");
             Console.WriteLine("The last successful checkpoint is retained.");
+            return 130;
         }
         finally { _downloading = false; }
     }
@@ -628,8 +713,9 @@ internal static class Program
         public TimeSpan? RetryAfter { get; } = retryAfter;
     }
 
-    private sealed class DownloadJob
+    internal sealed class DownloadJob
     {
+        public DownloadJob() { }
         public string Id { get; set; } = "";
         public string Url { get; set; } = "";
         public string DirectoryPath { get; set; } = "";
@@ -648,7 +734,6 @@ internal static class Program
 
     private sealed class StateStore(string directory)
     {
-        private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
         private string StatePath(DownloadJob job) => Path.Combine(directory, job.Id + ".json");
         public void Save(DownloadJob job)
         {
@@ -656,7 +741,7 @@ internal static class Program
             string temp = path + ".tmp";
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                JsonSerializer.Serialize(stream, job, JsonOptions);
+                JsonSerializer.Serialize(stream, job, DownloadJsonContext.Default.DownloadJob);
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temp, path, overwrite: true);
@@ -670,7 +755,7 @@ internal static class Program
                 try
                 {
                     using var stream = File.OpenRead(path);
-                    var job = JsonSerializer.Deserialize<DownloadJob>(stream, JsonOptions);
+                    var job = JsonSerializer.Deserialize(stream, DownloadJsonContext.Default.DownloadJob);
                     if (job is null || !Guid.TryParseExact(job.Id, "N", out _) ||
                         !string.Equals(Path.GetFileNameWithoutExtension(path), job.Id, StringComparison.OrdinalIgnoreCase) ||
                         !Uri.TryCreate(job.Url, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
@@ -689,3 +774,8 @@ internal static class Program
         }
     }
 }
+
+// AOT-safe state persistence; no reflection-based JSON metadata.
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(Program.DownloadJob))]
+internal partial class DownloadJsonContext : JsonSerializerContext { }

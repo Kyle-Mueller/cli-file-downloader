@@ -39,14 +39,41 @@ For gated/private Hugging Face files, set `HF_TOKEN` in your environment before 
 
 The downloader verifies range continuity, size, and available remote file identifiers (Hugging Face linked ETag/commit, strong HTTP ETag, or Last-Modified). It does not calculate a cryptographic checksum of the complete downloaded file. Storage durability also depends on the local filesystem or network storage server honoring flush requests.
 
-## Publish a standalone Windows EXE
+## Command-line usage
+
+Running the executable without arguments opens the interactive menu. For other applications or scripts, use:
 
 ```powershell
-dotnet publish .\cli-file-downloader\cli-file-downloader.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o .\publish
+.\cli-file-downloader.exe download "https://huggingface.co/strata-engine/Hy4-Flash-Strata/blob/main/Hy4-Flash-SQ-64.strata" "Z:\AI\GPT\models\strata-engine.Hy4-Flash-Strata"
+.\cli-file-downloader.exe list
+.\cli-file-downloader.exe resume all
+.\cli-file-downloader.exe resume <job-id>
+.\cli-file-downloader.exe --help
 ```
 
-Run `publish\cli-file-downloader.exe`. The published executable includes its .NET runtime. The download state is independent of the application's installation directory.
+`download` resumes an existing saved job when its URL and destination match. `list` returns tab-separated job ID, durable bytes, total bytes (or a dash) and destination path. Exit codes: 0 success, 1 failed or paused, 2 invalid command/arguments, 130 interrupted. Set `CLI_FILE_DOWNLOADER_STATE_DIR` to an absolute directory to isolate job state (and its instance lock) when necessary. Do not use different state directories to target the same destination file.
+
+## Publish a standalone Windows native EXE
+
+Install the .NET 11 SDK and the Visual Studio Desktop development with C++ workload on a Windows x64 build machine.
+
+```powershell
+dotnet publish .\cli-file-downloader\cli-file-downloader.csproj -c Release -r win-x64 --self-contained true -o .\publish
+```
+
+Native AOT compiles the app and required runtime code into `publish\cli-file-downloader.exe`. Users do not need a separate .NET installation. The executable is unsigned. The state directory is independent of the application's installation directory.
+
+## Development and releases
+
+- Work on `development`; open a pull request from `development` into `main`.
+- The **CI and draft release** workflow runs on development pushes, pull requests targeting main, and pushes to main. The **Build Windows x64 AOT** job publishes a native executable, runs a local HTTP test of interrupted downloads and cross-process resume, and uploads the executable and SHA-256 checksum as a workflow artifact.
+- A successful push to `main` (normally a merged PR) also creates an unpublished GitHub draft release with the exact built commit as its target, generated release notes, `cli-file-downloader.exe`, and `SHA256SUMS.txt`.
+- Versions use `v0.1.<workflow run number>`. Numbers can have gaps because development and PR builds also consume run numbers. The executable's version is derived from the same number.
+- Open the repository's Releases page, inspect the draft, review/edit the release notes, check that both assets are present, and click **Publish release** yourself. The workflow never publishes a release automatically and does not overwrite existing release notes or assets.
+- To retry a failed workflow, use Actions > the failed run > Re-run jobs. If an interrupted release upload left an incomplete draft, inspect and delete that draft before rerunning. Do not delete published releases to retry.
+- To enforce the branch policy, a repository administrator should create a ruleset for `main` requiring pull requests and the **Build Windows x64 AOT** status check, and disallow direct pushes, force pushes, and branch deletion. Do not require self-approval if you are the sole maintainer; instead use the required CI check. Configure the rule after the first check has appeared in GitHub.
+- Keep GitHub Actions enabled, including the first-party actions used by the workflow. The release job requests a repository-scoped `GITHUB_TOKEN` with contents write permission; no personal access token is needed.
 
 ## Verification
 
-The solution and project files are provided as source. A .NET SDK was not available in the environment used to prepare this archive, so a compile and Windows network-disconnect/reboot test have not been performed. Run the build command above before relying on it for large downloads.
+The Windows CI smoke test uses only a local HTTP server and verifies the published executable, durable download state, HTTP range resume in a second process, exact final bytes, and refusal to overwrite an existing file. This is not a full physical reboot, disk-power-loss, SMB, or Starlink test.
