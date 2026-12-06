@@ -38,6 +38,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ./tests/resume_all_smoke.py ./publish/cli-file-downloader.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python ./tests/terminal_smoke.py ./publish/cli-file-downloader.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python ./tests/parallel_smoke.py ./publish/cli-file-downloader.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Prepare executable and checksum

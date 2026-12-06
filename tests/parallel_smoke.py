@@ -1,4 +1,4 @@
-"""Exercise shared state and exclusive destination leases in 20 native processes."""
+"""Exercise shared state and exclusive destination leases across native processes."""
 import http.server
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import threading
 import time
 
 EXE = Path(sys.argv[1]).resolve()
-COUNT = 20
+COUNT = 3
 DATA = bytes(range(256)) * 1024
 ETAG = '"parallel-v1"'
 

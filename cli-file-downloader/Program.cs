@@ -22,7 +22,7 @@ internal static partial class Program
     private static readonly TimeSpan CheckpointInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan NetworkTimeout = TimeSpan.FromSeconds(30);
     private static readonly CancellationTokenSource Shutdown = new();
-    private static int _activeDownloads;
+    private static int _activeOperations;
 
     private static readonly HttpClient Http = new(new SocketsHttpHandler
     {
@@ -41,7 +41,7 @@ internal static partial class Program
         }
         Console.CancelKeyPress += (_, e) =>
         {
-            if (Volatile.Read(ref _activeDownloads) == 0) return;
+            if (Volatile.Read(ref _activeOperations) == 0) return;
             e.Cancel = true;
             Shutdown.Cancel();
         };
@@ -145,23 +145,34 @@ internal static partial class Program
 
         Ui.Heading(parallel ? "Resume all / Parallel" : "Resume all / Sequential");
         int[] results;
-        if (parallel)
+        // Keep Ctrl+C cooperative from the first screen paint through terminal restoration.
+        Interlocked.Increment(ref _activeOperations);
+        try
         {
-            Console.WriteLine("  Press Ctrl+C to save progress and exit.");
-            // Opening a destination (especially a mapped drive) can block before the first await.
-            results = await Task.WhenAll(jobs.Select((job, i) => Task.Run(() =>
-                RunDownloadAsync(job, store, new TransferOutput($"[{i + 1}] {job.FileName}")))));
-        }
-        else
-        {
-            var finished = new List<int>();
-            foreach (var job in jobs)
+            using var display = BatchDisplay.TryOpen(jobs, parallel);
+            async Task<int> RunJob(int i)
             {
-                if (Shutdown.IsCancellationRequested) break;
-                finished.Add(await RunDownloadAsync(job, store));
+                string? label = parallel ? $"[{i + 1}] {jobs[i].FileName}" : null;
+                int code = await RunDownloadAsync(jobs[i], store, new TransferOutput(label, display, i));
+                display?.Finish(i, code);
+                return code;
             }
-            results = finished.ToArray();
+
+            if (parallel)
+            {
+                if (display is null) Console.WriteLine("  Press Ctrl+C to save progress and exit.");
+                // Opening a mapped drive can block before the first await.
+                results = await Task.WhenAll(Enumerable.Range(0, jobs.Count).Select(i => Task.Run(() => RunJob(i))));
+            }
+            else
+            {
+                var finished = new List<int>();
+                for (int i = 0; i < jobs.Count && !Shutdown.IsCancellationRequested; i++)
+                    finished.Add(await RunJob(i));
+                results = finished.ToArray();
+            }
         }
+        finally { Interlocked.Decrement(ref _activeOperations); }
 
         int completed = results.Count(code => code == 0);
         int skipped = results.Count(code => code == 3);
@@ -275,7 +286,7 @@ internal static partial class Program
     private static async Task<int> RunDownloadAsync(DownloadJob job, StateStore store, TransferOutput? output = null)
     {
         output ??= new TransferOutput();
-        Interlocked.Increment(ref _activeDownloads);
+        Interlocked.Increment(ref _activeOperations);
         try
         {
             if (Shutdown.IsCancellationRequested) return 130;
@@ -314,14 +325,14 @@ internal static partial class Program
             output.Error($"Could not access download state: {ex.Message}");
             return 1;
         }
-        finally { Interlocked.Decrement(ref _activeDownloads); }
+        finally { Interlocked.Decrement(ref _activeOperations); }
     }
 
     private static async Task<int> RunOwnedDownloadAsync(DownloadJob job, StateStore store, TransferOutput output)
     {
         CancellationToken ct = Shutdown.Token;
-        output.Line($"Downloading to {job.FinalPath}", ConsoleColor.Cyan);
-        if (!output.IsParallel) output.Line("Press Ctrl+C to save progress and exit.");
+        output.Line($"Downloading to {job.FinalPath}", ConsoleColor.Cyan, status: "Connecting");
+        if (!output.IsParallel && !output.HasLiveRow) output.Line("Press Ctrl+C to save progress and exit.");
         int failures = 0;
         try
         {
@@ -528,6 +539,7 @@ internal static partial class Program
         var clock = Stopwatch.StartNew();
         TimeSpan lastCheckpoint = clock.Elapsed;
         var progress = new ProgressDisplay(offset, totalSize, output);
+        if (output.HasLiveRow) progress.Show(offset, force: true);
         try
         {
             using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -709,7 +721,13 @@ internal static partial class Program
         {
             TimeSpan elapsed = _clock.Elapsed;
             double seconds = (elapsed - _last).TotalSeconds;
-            if (!force && seconds < (output.IsParallel ? 5 : 1)) return;
+            double interval = output.IsParallel && !output.HasLiveRow ? 5 : 1;
+            if (!force && seconds < interval)
+            {
+                // The screen samples the latest byte count even if the next read stalls.
+                if (output.HasLiveRow) output.Progress(done, total, _speed);
+                return;
+            }
             if (seconds >= .1)
             {
                 double instant = (done - _previous) / seconds;
@@ -717,6 +735,11 @@ internal static partial class Program
             }
             _previous = done;
             _last = elapsed;
+            if (output.HasLiveRow)
+            {
+                output.Progress(done, total, _speed);
+                return;
+            }
             string speed = $"{_speed / 1048576:F1} MiB/s";
             string line = total is long size
                 ? $"{Percent(done, size),6:F1}% | {Amount(done)} / {Amount(size)} | {speed} | ETA {Eta(size - done, _speed)}"
@@ -752,7 +775,7 @@ internal static partial class Program
             Console.WriteLine();
             _width = 0;
         }
-        private static string Eta(long remaining, double speed)
+        public static string Eta(long remaining, double speed)
         {
             if (remaining <= 0) return "00:00:00";
             if (speed <= 0) return "--:--:--";

@@ -108,14 +108,26 @@ internal static partial class Program
     }
 
     // A numbered label also distinguishes files with the same name in different folders.
-    private sealed class TransferOutput(string? label = null)
+    private sealed class TransferOutput(string? label = null, BatchDisplay? display = null, int index = 0)
     {
         private readonly string _prefix = label is null ? "" : label + "  |  ";
         public bool IsParallel => _prefix.Length != 0;
         public int PrefixWidth => _prefix.Length;
 
-        public void Line(string text, ConsoleColor? color = null) => Ui.Line(_prefix + text, color);
-        public void Error(string text) => Console.Error.WriteLine(_prefix + text);
+        public bool HasLiveRow => display is not null;
+        public void Progress(long done, long? total, double speed) => display?.Progress(index, done, total, speed);
+
+        public void Line(string text, ConsoleColor? color = null, string? status = null)
+        {
+            if (display is null) Ui.Line(_prefix + text, color);
+            else display.Status(index, status ?? text);
+        }
+
+        public void Error(string text)
+        {
+            display?.Status(index, "Failed: " + text);
+            if (display is null || Console.IsErrorRedirected) Console.Error.WriteLine(_prefix + text);
+        }
     }
 
     private static class Ui
@@ -123,7 +135,7 @@ internal static partial class Program
         private static readonly object OutputLock = new();
         public static readonly bool IsTerminal = !Console.IsOutputRedirected &&
             Environment.GetEnvironmentVariable("TERM") != "dumb";
-        private static readonly bool UseColor = IsTerminal &&
+        public static readonly bool UseColor = IsTerminal &&
             string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
 
         public static int Width
@@ -186,9 +198,8 @@ internal static partial class Program
             Console.WriteLine(description);
         }
 
-        public static string Bar(double percent)
+        public static string Bar(double percent, int width = 12)
         {
-            const int width = 12;
             int filled = (int)(percent * width / 100);
             return "[" + new string('#', filled) + new string('-', width - filled) + "]";
         }
