@@ -115,7 +115,10 @@ internal static partial class Program
         public int PrefixWidth => _prefix.Length;
 
         public bool HasLiveRow => display is not null;
-        public void Progress(long done, long? total, double speed) => display?.Progress(index, done, total, speed);
+        public void Progress(long done, long? total, double speed, int received) =>
+            display?.Progress(index, done, total, speed, received);
+        public void Saved(DownloadJob job) =>
+            display?.Progress(index, job.DurableBytes, job.TotalBytes, null, 0);
 
         public void Line(string text, ConsoleColor? color = null, string? status = null)
         {
@@ -198,9 +201,10 @@ internal static partial class Program
             Console.WriteLine(description);
         }
 
-        public static string Bar(double percent, int width = 12)
+        public static string Bar(double? percent, int width = 12)
         {
-            int filled = (int)(percent * width / 100);
+            if (percent is null) return "[" + "?".PadLeft(width / 2 + 1).PadRight(width) + "]";
+            int filled = (int)(percent.Value * width / 100);
             return "[" + new string('#', filled) + new string('-', width - filled) + "]";
         }
     }

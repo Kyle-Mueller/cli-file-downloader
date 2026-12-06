@@ -1,7 +1,8 @@
-"""Watch three native downloads advance in their original Windows console rows."""
+"""Check three per-file bars and their combined progress in a real Windows console."""
 import ctypes
 import http.server
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -19,17 +20,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.server.seeding:
             self.send_error(404)
             return
+        index = NAMES.index(self.path.removeprefix("/"))
+        chunk = HALF * (index + 1)
         self.send_response(200)
-        self.send_header("Content-Length", str(2 * len(HALF)))
+        self.send_header("Content-Length", str(2 * len(chunk)))
         self.end_headers()
-        for gate in self.server.gates:
+        for gate in (self.server.first_half[index], self.server.finish):
             if not gate.wait(timeout=25):
                 return
-            self.wfile.write(HALF)
+            self.wfile.write(chunk)
             self.wfile.flush()
 
 
-def wait_for_rows(process, percent):
+def wait_for_rows(process, percentages, overall, *, moving=False):
     console = ctypes.WinDLL("kernel32", use_last_error=True)
     console.CreateFileW.restype = ctypes.c_void_p
     deadline = time.monotonic() + 12
@@ -41,7 +44,7 @@ def wait_for_rows(process, percent):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             rows = []
-            for y in range(1, len(NAMES) + 1):
+            for y in range(len(NAMES) + 1):
                 line = ctypes.create_unicode_buffer(80)
                 count = ctypes.c_uint32()
                 if not console.ReadConsoleOutputCharacterW(handle, line, 79, y << 16, ctypes.byref(count)):
@@ -49,11 +52,16 @@ def wait_for_rows(process, percent):
                 rows.append(line[:count.value])
         finally:
             console.CloseHandle(handle)
-        if all(row.startswith(f"[{i}] {name} ") and percent in row
-               for i, (row, name) in enumerate(zip(rows, NAMES), 1)):
+        batch = rows[0]
+        file_rows_match = all(row.startswith(f"[{i}] {name} ") and f" {percent}%" in row
+                              for i, (row, name, percent) in enumerate(zip(rows[1:], NAMES, percentages), 1))
+        rate = re.search(r"([0-9.]+) (?:B|KiB|MiB|GiB)/s", batch)
+        has_eta = re.search(r"ETA \d+:\d{2}:\d{2}", batch)
+        if (file_rows_match and batch.startswith("Overall [") and f" {overall}%" in batch
+                and rate and (not moving or (float(rate[1]) > 0 and has_eta))):
             return
         time.sleep(.1)
-    raise AssertionError((percent, rows))
+    raise AssertionError((overall, percentages, rows))
 
 
 def check():
@@ -62,7 +70,8 @@ def check():
         env = dict(os.environ, CLI_FILE_DOWNLOADER_STATE_DIR=str(Path(temp) / "state"))
         env.pop("TERM", None)
         server.seeding = True
-        server.gates = [threading.Event(), threading.Event()]
+        server.first_half = [threading.Event() for _ in NAMES]
+        server.finish = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for name in NAMES:
@@ -73,18 +82,22 @@ def check():
                 process = subprocess.Popen([EXE, "resume", "all", "--parallel"], env=env,
                                            stdin=keyboard, stdout=screen, stderr=screen)
                 try:
-                    wait_for_rows(process, "0.0%")
-                    server.gates[0].set()
-                    wait_for_rows(process, "50.0%")
-                    server.gates[1].set()
+                    wait_for_rows(process, ["0.0"] * 3, "0.0")
+                    # The largest file holds half the batch's bytes.
+                    server.first_half[2].set()
+                    wait_for_rows(process, ["0.0", "0.0", "50.0"], "25.0", moving=True)
+                    for gate in server.first_half:
+                        gate.set()
+                    wait_for_rows(process, ["50.0"] * 3, "50.0", moving=True)
+                    server.finish.set()
                     assert process.wait(timeout=15) == 0
                 finally:
-                    for gate in server.gates:
+                    for gate in [*server.first_half, server.finish]:
                         gate.set()
                     if process.poll() is None:
                         process.kill()
                         process.wait()
-            assert all((dest / name).read_bytes() == HALF * 2 for name in NAMES)
+            assert all((dest / name).read_bytes() == HALF * (i * 2) for i, name in enumerate(NAMES, 1))
         finally:
             server.shutdown()
 

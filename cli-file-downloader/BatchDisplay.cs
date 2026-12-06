@@ -11,6 +11,7 @@ internal static partial class Program
         private readonly string _title;
         private readonly long _started = Environment.TickCount64;
         private readonly Timer _timer;
+        private readonly Queue<(long Time, double Bytes)> _rateSamples = new();
         private readonly nint _handle;
         private readonly uint _originalMode;
         private string[] _lastLines = [];
@@ -22,6 +23,7 @@ internal static partial class Program
             public readonly string Name = job.FileName;
             public long Done = job.DurableBytes;
             public long? Total = job.TotalBytes;
+            public double Received; // Payload written during this run, excluding saved checkpoints.
             public string Status = "Queued";
             public double? Speed;
             public int? Result;
@@ -50,6 +52,7 @@ internal static partial class Program
         {
             _rows = jobs.Select(job => new Row(job)).ToArray();
             _title = parallel ? "Resume all / Parallel" : "Resume all / Sequential";
+            _rateSamples.Enqueue((_started, 0));
             _handle = handle;
             _originalMode = originalMode;
             // An alternate screen gives every row an address independent of scrollback.
@@ -69,7 +72,7 @@ internal static partial class Program
             }
         }
 
-        public void Progress(int index, long done, long? total, double speed)
+        public void Progress(int index, long done, long? total, double? speed, int received)
         {
             var row = _rows[index];
             lock (row)
@@ -77,6 +80,7 @@ internal static partial class Program
                 row.Done = done;
                 row.Total = total;
                 row.Speed = speed;
+                row.Received += received;
             }
         }
 
@@ -87,6 +91,11 @@ internal static partial class Program
             {
                 row.Result = result;
                 row.Speed = null;
+                if (result == 0)
+                {
+                    row.Total ??= row.Done;
+                    row.Done = row.Total.Value;
+                }
                 row.Status = result switch
                 {
                     0 => "Completed",
@@ -112,14 +121,16 @@ internal static partial class Program
                     int page = (int)((Environment.TickCount64 - _started) / 6000 % pages);
                     int start = page * pageSize;
                     int count = Math.Min(pageSize, _rows.Length - start);
-                    var lines = new List<string>(count + 2);
-                    if (height >= 3) lines.Add(Clip(_title, width));
-                    for (int i = start; i < start + count; i++)
-                        lines.Add(FormatRow(i, width, live: true));
+                    var lines = new List<string>(count + 2) { FormatOverall(width) };
                     if (height >= 2)
                     {
+                        for (int i = start; i < start + count; i++)
+                            lines.Add(FormatRow(i, width, live: true));
+                    }
+                    if (height >= 3)
+                    {
                         string pageInfo = pages > 1 ? $"Page {page + 1}/{pages}   " : "";
-                        lines.Add(Clip(pageInfo + "Ctrl+C to save and exit", width));
+                        lines.Add(Clip(pageInfo + _title + "   Ctrl+C to save and exit", width));
                     }
 
                     // Repaint changed lines in one write. No transfer writes directly to this screen.
@@ -139,6 +150,65 @@ internal static partial class Program
             }
         }
 
+        private string FormatOverall(int width, bool final = false)
+        {
+            double done = 0, total = 0, received = 0;
+            int included = 0;
+            bool sizesKnown = true, canFinish = !Shutdown.IsCancellationRequested;
+            foreach (var row in _rows)
+            {
+                lock (row)
+                {
+                    if (row.Result == 3) continue; // Another process owns this transfer.
+                    included++;
+                    received += row.Received;
+                    if (row.Total is long size)
+                    {
+                        total += size;
+                        done += Math.Min(row.Done, size);
+                    }
+                    else
+                    {
+                        done += row.Done;
+                        sizesKnown = false;
+                    }
+                    if (row.Result is 1 or 130) canFinish = false;
+                }
+            }
+
+            double speed = MeasureSpeed(received, final);
+            double? percent = sizesKnown && included > 0 ? Percent(done, total) : null;
+            string eta = percent.HasValue && canFinish ? ProgressDisplay.Eta(total - done, speed) : "--:--:--";
+            bool compact = width < 54;
+            string label = width < 42 ? "All" : "Overall";
+            string value = percent is double known ? known.ToString(compact ? "0" : "0.0") + "%" : "--";
+            if (compact && (eta.StartsWith("00:") || eta.StartsWith("--:"))) eta = eta[3..];
+            string rate = Amount(speed) + "/s";
+            if (compact) rate = rate.Replace(" ", "");
+            if (final) rate = "avg " + rate;
+            string gap = compact ? " " : "  ";
+            string metrics = $"{value}{gap}{rate}{gap}ETA {eta}";
+            int barWidth = width >= 64 ? 18 : width >= 54 ? 10 : width >= 42 ? 6 : 3;
+            barWidth = Math.Clamp(width - label.Length - metrics.Length - 4, 1, barWidth);
+            string line = $"{label} {Ui.Bar(percent, barWidth)} {metrics}";
+            string bytes = percent.HasValue ? $"{Amount(done)} / {Amount(total)}" : Amount(done);
+            if (line.Length + 2 + bytes.Length <= width) line += "  " + bytes;
+            return Clip(line, width);
+        }
+
+        private double MeasureSpeed(double received, bool final)
+        {
+            long now = Environment.TickCount64;
+            if (final) return received * 1000 / Math.Max(1, now - _started);
+
+            // Use the same wall-clock window for every transfer. Old data ages out during a stall.
+            while (_rateSamples.Count > 1 && now - _rateSamples.Peek().Time >= 3000)
+                _rateSamples.Dequeue();
+            var previous = _rateSamples.Peek();
+            _rateSamples.Enqueue((now, received));
+            return (received - previous.Bytes) * 1000 / Math.Max(1, now - previous.Time);
+        }
+
         private string FormatRow(int index, int width, bool live)
         {
             var row = _rows[index];
@@ -148,9 +218,7 @@ internal static partial class Program
                 int nameWidth = Math.Clamp(width / 3, 4, 32);
                 string name = Clip($"[{index + 1}] {row.Name}", nameWidth, pad: true);
                 double? percent = row.Result == 0 ? 100 : row.Total is long size ? Percent(row.Done, size) : null;
-                string bar = percent is double known
-                    ? Ui.Bar(known, barWidth)
-                    : "[" + "?".PadLeft(barWidth / 2 + 1).PadRight(barWidth) + "]";
+                string bar = Ui.Bar(percent, barWidth);
                 string value = percent is double p ? $"{p,5:F1}%" : "    --";
                 string prefix = $"{name}  {bar} {value}  ";
                 string details = row.Status;
@@ -210,6 +278,7 @@ internal static partial class Program
                     if (_handle != 0) SetConsoleMode(_handle, _originalMode);
                 }
                 int width = Math.Max(1, Ui.Width - 1);
+                Console.WriteLine(FormatOverall(width, final: true));
                 for (int i = 0; i < _rows.Length; i++) Console.WriteLine(FormatRow(i, width, live: false));
             }
         }

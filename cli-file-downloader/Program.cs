@@ -331,6 +331,7 @@ internal static partial class Program
     private static async Task<int> RunOwnedDownloadAsync(DownloadJob job, StateStore store, TransferOutput output)
     {
         CancellationToken ct = Shutdown.Token;
+        output.Saved(job);
         output.Line($"Downloading to {job.FinalPath}", ConsoleColor.Cyan, status: "Connecting");
         if (!output.IsParallel && !output.HasLiveRow) output.Line("Press Ctrl+C to save progress and exit.");
         int failures = 0;
@@ -357,6 +358,7 @@ internal static partial class Program
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested && IsRetryable(ex))
                 {
+                    output.Saved(job);
                     if (job.DurableBytes > before) failures = 0;
                     failures = Math.Min(failures + 1, 6);
                     TimeSpan delay = TimeSpan.FromSeconds(Math.Min(60, 1 << failures));
@@ -377,6 +379,7 @@ internal static partial class Program
             output.Line($"Stopped after an I/O error: {ex.Message}. The last successful checkpoint is retained.", ConsoleColor.Yellow);
             return 130;
         }
+        finally { output.Saved(job); }
     }
 
     private static bool IsRetryable(Exception ex) => ex is HttpRequestException or IOException or
@@ -411,7 +414,7 @@ internal static partial class Program
                 (job.TotalBytes is long expected && job.DurableBytes > expected))
             {
                 output.Line("The partial file is shorter than its checkpoint or inconsistent. Restarting safely.");
-                Reset(job, store, file);
+                Reset(job, store, file, output);
             }
             if (file.Length > job.DurableBytes)
             {
@@ -431,7 +434,7 @@ internal static partial class Program
                 if (job.DurableBytes > 0 && !HasIdentity(job))
                 {
                     output.Line("Server supplied no file validator. Restarting rather than combining unverifiable versions.");
-                    Reset(job, store, file);
+                    Reset(job, store, file, output);
                 }
                 if (!await TransferAsync(job, store, file, output, ct)) return false;
             }
@@ -460,7 +463,7 @@ internal static partial class Program
         if (status == 416 && offset > 0)
         {
             output.Line("Server rejected the saved byte range. Restarting safely.");
-            Reset(job, store, file);
+            Reset(job, store, file, output);
             return false;
         }
         if (status is 408 or 425 or 429 || status >= 500 && status <= 599)
@@ -502,7 +505,7 @@ internal static partial class Program
                 (job.TotalBytes is long previousTotal && previousTotal != total)))
             {
                 output.Line("Remote file identity or size changed. Restarting to avoid a corrupt file.");
-                Reset(job, store, file);
+                Reset(job, store, file, output);
                 return false;
             }
             totalSize = total;
@@ -513,7 +516,7 @@ internal static partial class Program
             if (offset > 0)
             {
                 output.Line("Server returned HTTP 200 instead of a partial response. Restarting from byte zero.");
-                Reset(job, store, file);
+                Reset(job, store, file, output);
                 offset = 0;
             }
             totalSize = response.Content.Headers.ContentLength;
@@ -563,13 +566,13 @@ internal static partial class Program
                 await file.WriteAsync(buffer.AsMemory(0, count), ct);
                 // Only successfully completed writes are eligible for a checkpoint.
                 safePosition += count;
+                progress.Show(safePosition, received: count);
                 if (safePosition - job.DurableBytes >= CheckpointBytes ||
                     clock.Elapsed - lastCheckpoint >= CheckpointInterval)
                 {
                     Checkpoint(job, store, file, safePosition);
                     lastCheckpoint = clock.Elapsed;
                 }
-                progress.Show(safePosition);
             }
             if (endExclusive is long expectedEnd && safePosition != expectedEnd)
                 throw new IOException($"Connection ended early at byte {safePosition:N0}; expected {expectedEnd:N0}.");
@@ -689,7 +692,7 @@ internal static partial class Program
         catch { job.DurableBytes = previous; throw; }
     }
 
-    private static void Reset(DownloadJob job, StateStore store, FileStream file)
+    private static void Reset(DownloadJob job, StateStore store, FileStream file, TransferOutput output)
     {
         // First invalidate the old checkpoint. A crash between this and truncation
         // leaves extra bytes which will be discarded on the next launch.
@@ -700,15 +703,16 @@ internal static partial class Program
         job.LastModified = null;
         job.ReadyToCommit = false;
         store.Save(job);
+        output.Saved(job);
         file.SetLength(0);
         file.Position = 0;
         file.Flush(flushToDisk: true);
     }
 
-    private static string Amount(long bytes) => bytes >= 1024L * 1024 * 1024
+    private static string Amount(double bytes) => bytes >= 1024L * 1024 * 1024
         ? $"{bytes / 1073741824.0:F2} GiB" : bytes >= 1024 * 1024
-        ? $"{bytes / 1048576.0:F2} MiB" : bytes >= 1024 ? $"{bytes / 1024.0:F2} KiB" : $"{bytes} B";
-    private static double Percent(long done, long total) => total == 0 ? 100 : Math.Clamp(100.0 * done / total, 0, 100);
+        ? $"{bytes / 1048576.0:F2} MiB" : bytes >= 1024 ? $"{bytes / 1024.0:F2} KiB" : $"{bytes:F0} B";
+    private static double Percent(double done, double total) => total == 0 ? 100 : Math.Clamp(100.0 * done / total, 0, 100);
 
     private sealed class ProgressDisplay(long initial, long? total, TransferOutput output)
     {
@@ -717,7 +721,7 @@ internal static partial class Program
         private TimeSpan _last;
         private int _width;
         private double _speed;
-        public void Show(long done, bool force = false)
+        public void Show(long done, int received = 0, bool force = false)
         {
             TimeSpan elapsed = _clock.Elapsed;
             double seconds = (elapsed - _last).TotalSeconds;
@@ -725,7 +729,7 @@ internal static partial class Program
             if (!force && seconds < interval)
             {
                 // The screen samples the latest byte count even if the next read stalls.
-                if (output.HasLiveRow) output.Progress(done, total, _speed);
+                if (output.HasLiveRow) output.Progress(done, total, _speed, received);
                 return;
             }
             if (seconds >= .1)
@@ -737,7 +741,7 @@ internal static partial class Program
             _last = elapsed;
             if (output.HasLiveRow)
             {
-                output.Progress(done, total, _speed);
+                output.Progress(done, total, _speed, received);
                 return;
             }
             string speed = $"{_speed / 1048576:F1} MiB/s";
@@ -775,7 +779,7 @@ internal static partial class Program
             Console.WriteLine();
             _width = 0;
         }
-        public static string Eta(long remaining, double speed)
+        public static string Eta(double remaining, double speed)
         {
             if (remaining <= 0) return "00:00:00";
             if (speed <= 0) return "--:--:--";
