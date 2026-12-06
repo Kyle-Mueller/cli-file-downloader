@@ -35,7 +35,10 @@ For gated/private Hugging Face files, set `HF_TOKEN` in your environment before 
 - On retry, the original URL is requested again so expired signed CDN links can be refreshed. HTTP Range, Content-Range, total size and available remote validators are checked before appending. A server that ignores Range requests, changes the file, or supplies no usable validator may force a restart from zero rather than combine different file versions.
 - Press Ctrl+C during a download to checkpoint and exit. After restarting Windows, reopen the application. Saved jobs are listed automatically: choose a numbered job or `A` to resume all sequentially. There is no automatic Windows startup task.
 - Permanent HTTP errors such as 401, 403 and 404 pause the job and return to the menu rather than retry a broken URL endlessly.
-- Only one application instance is permitted per Windows user profile. Do not modify partial files or state manually while the application is running.
+- Multiple instances can download different files simultaneously, using the same saved job directory. The interactive list marks jobs as active or paused. Selecting an active job skips it instead of closing the application or opening a duplicate transfer.
+- Each destination path has its own exclusive file-handle lease under the local state directory's `.locks` folder. The lease is held across network retries and finalization. The OS releases it on process exit, crash or reboot; the small empty lock files are deliberately retained. Their existence does not mean a job is running.
+- Resume all processes idle jobs sequentially in the current session and skips jobs owned by other sessions. Launch more sessions for parallel downloads. There is no application-imposed session limit.
+- Stop older single-instance versions before upgrading. Do not modify partial files, state, or lock files manually while any session is running. Use the same state directory and consistent absolute paths for a destination; different state directories, Windows user profiles, PCs, drive-letter aliases, junctions or other aliases to the same physical file are not coordinated.
 
 The downloader verifies range continuity, size, and available remote file identifiers (Hugging Face linked ETag/commit, strong HTTP ETag, or Last-Modified). It does not calculate a cryptographic checksum of the complete downloaded file. Storage durability also depends on the local filesystem or network storage server honoring flush requests.
 
@@ -46,12 +49,24 @@ Running the executable without arguments opens the interactive menu. For other a
 ```powershell
 .\cli-file-downloader.exe download "https://huggingface.co/strata-engine/Hy4-Flash-Strata/blob/main/Hy4-Flash-SQ-64.strata" "Z:\AI\GPT\models\strata-engine.Hy4-Flash-Strata"
 .\cli-file-downloader.exe list
+.\cli-file-downloader.exe list --status
 .\cli-file-downloader.exe resume all
 .\cli-file-downloader.exe resume <job-id>
 .\cli-file-downloader.exe --help
 ```
 
-`download` resumes an existing saved job when its URL and destination match. `list` returns tab-separated job ID, durable bytes, total bytes (or a dash) and destination path. Exit codes: 0 success, 1 failed or paused, 2 invalid command/arguments, 130 interrupted. Set `CLI_FILE_DOWNLOADER_STATE_DIR` to an absolute directory to isolate job state (and its instance lock) when necessary. Do not use different state directories to target the same destination file.
+`download` resumes an existing saved job when its URL and destination match. `list` returns tab-separated job ID, durable bytes, total bytes (or a dash) and destination path. The optional `list --status` appends a fifth tab-separated field (`active` or `paused`); status is a point-in-time observation. Exit codes: 0 success, 1 failed or paused, 2 invalid command/arguments, 3 destination already active in another session, 130 interrupted. `resume all` skips active jobs without treating them as failures. Set `CLI_FILE_DOWNLOADER_STATE_DIR` to an absolute directory to isolate job state when necessary. Keep all sessions targeting the same files on the same state directory.
+
+### Start multiple downloads
+
+Launch a separate process for each file, for example from PowerShell:
+
+```powershell
+Start-Process -FilePath .\cli-file-downloader.exe
+Start-Process -FilePath .\cli-file-downloader.exe
+```
+
+Each window can independently start or resume a download. For scripted launches, call `download <url> <directory>` with the appropriate arguments in separate processes. All sessions share saved progress; transfers compete for the available network and disk bandwidth.
 
 ## Publish a standalone Windows native EXE
 
@@ -76,4 +91,4 @@ Native AOT compiles the app and required runtime code into `publish\cli-file-dow
 
 ## Verification
 
-The Windows CI smoke test uses only a local HTTP server and verifies the published executable, durable download state, HTTP range resume in a second process, exact final bytes, and refusal to overwrite an existing file. This is not a full physical reboot, disk-power-loss, SMB, or Starlink test.
+The Windows CI smoke test uses only a local HTTP server and verifies the published executable, durable download state, HTTP range resume in a second process, exact final bytes, and refusal to overwrite an existing file. The parallel smoke test additionally holds 20 independent download sessions open at the same time, verifies active status and duplicate rejection, kills one process and resumes its job in another process, and checks the final bytes and state cleanup. These tests are not full physical reboot, disk-power-loss, SMB, or Starlink tests.

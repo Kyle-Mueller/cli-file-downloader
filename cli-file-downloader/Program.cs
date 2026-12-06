@@ -6,6 +6,8 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -60,10 +62,6 @@ internal static class Program
             }
             var store = new StateStore(root);
             Directory.CreateDirectory(root);
-            // Prevent two copies from writing to the same partial files.
-            using var instanceLock = new FileStream(Path.Combine(root, "instance.lock"),
-                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-
             if (args.Length != 0) return await RunCommandAsync(args, store);
 
             Console.WriteLine("Resilient Downloader | .NET 11");
@@ -76,7 +74,8 @@ internal static class Program
                 for (int i = 0; i < jobs.Count; i++)
                 {
                     var job = jobs[i];
-                    Console.WriteLine($"[{i + 1}] {job.FileName} - {Amount(job.DurableBytes)}" +
+                    string status = store.IsActive(job) ? "Active in another session" : "Paused";
+                    Console.WriteLine($"[{i + 1}] [{status}] {job.FileName} - {Amount(job.DurableBytes)}" +
                         (job.TotalBytes is long total ? $" / {Amount(total)} ({Percent(job.DurableBytes, total):F1}%)" : ""));
                     Console.WriteLine($"    {job.FinalPath}");
                     if (job.ReadyToCommit) Console.WriteLine("    Downloaded; awaiting final rename.");
@@ -90,8 +89,12 @@ internal static class Program
                 {
                     try
                     {
-                        var job = CreateJob(store, jobs);
+                        var job = CreateJob(store);
                         if (job is not null) await RunDownloadAsync(job, store);
+                    }
+                    catch (DownloadBusyException ex)
+                    {
+                        Console.WriteLine(ex.Message);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
                         or NotSupportedException)
@@ -117,7 +120,7 @@ internal static class Program
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine($"Could not open local download state. Is another instance running?\n{ex.Message}");
+            Console.Error.WriteLine($"Could not access local download state.\n{ex.Message}");
             return 1;
         }
         finally { Http.Dispose(); }
@@ -128,27 +131,38 @@ internal static class Program
         Console.WriteLine("cli-file-downloader [command]");
         Console.WriteLine("  (no arguments)                 Interactive download manager");
         Console.WriteLine("  download <url> <directory>     Start or resume the same download");
-        Console.WriteLine("  list                          List unfinished download IDs and paths");
+        Console.WriteLine("  list [--status]               List unfinished jobs; optionally include active/paused");
+        Console.WriteLine("  Multiple sessions can download different files concurrently.");
         Console.WriteLine("  resume <job-id|all>            Resume saved jobs without prompting");
         Console.WriteLine("  --help                        Show this help");
-        Console.WriteLine("Exit codes: 0 = success, 1 = failed/paused, 2 = invalid arguments, 130 = interrupted.");
+        Console.WriteLine("Exit codes: 0 = success, 1 = failed/paused, 2 = invalid arguments, 3 = already active, 130 = interrupted.");
     }
 
     private static async Task<int> RunCommandAsync(string[] args, StateStore store)
     {
         var jobs = store.Load();
-        if (args.Length == 1 && args[0].Equals("list", StringComparison.OrdinalIgnoreCase))
+        if (args[0].Equals("list", StringComparison.OrdinalIgnoreCase) &&
+            (args.Length == 1 || (args.Length == 2 && args[1] == "--status")))
         {
             foreach (var job in jobs)
-                Console.WriteLine($"{job.Id}\t{job.DurableBytes}\t{job.TotalBytes?.ToString() ?? "-"}\t{job.FinalPath}");
+            {
+                string line = $"{job.Id}\t{job.DurableBytes}\t{job.TotalBytes?.ToString() ?? "-"}\t{job.FinalPath}";
+                if (args.Length == 2) line += store.IsActive(job) ? "\tactive" : "\tpaused";
+                Console.WriteLine(line);
+            }
             return 0;
         }
         if (args.Length == 3 && args[0].Equals("download", StringComparison.OrdinalIgnoreCase))
         {
             try
             {
-                var job = CreateJob(store, jobs, args[1], args[2], nonInteractive: true);
+                var job = CreateJob(store, args[1], args[2], nonInteractive: true);
                 return job is null ? 1 : await RunDownloadAsync(job, store);
+            }
+            catch (DownloadBusyException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                return 3;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
@@ -165,7 +179,8 @@ internal static class Program
                 {
                     int code = await RunDownloadAsync(job, store);
                     if (code == 130) return code;
-                    if (code != 0) result = 1;
+                    // Jobs already owned by another process are not failures.
+                    if (code != 0 && code != 3) result = 1;
                 }
                 return result;
             }
@@ -181,7 +196,7 @@ internal static class Program
         return 2;
     }
 
-    private static DownloadJob? CreateJob(StateStore store, List<DownloadJob> jobs,
+    private static DownloadJob? CreateJob(StateStore store,
         string? inputUrl = null, string? inputDirectory = null, bool nonInteractive = false)
     {
         if (!nonInteractive) Console.Write("File URL: ");
@@ -225,8 +240,11 @@ internal static class Program
             Id = Guid.NewGuid().ToString("N"), Url = uri.AbsoluteUri,
             DirectoryPath = directory, FileName = fileName, CreatedUtc = DateTimeOffset.UtcNow
         };
-        var existing = jobs.FirstOrDefault(j => string.Equals(j.FinalPath, job.FinalPath,
-            StringComparison.OrdinalIgnoreCase));
+        // A fresh snapshot under the destination lease prevents two sessions
+        // from registering independent jobs for the same path.
+        using var registrationLease = store.TryAcquireTarget(job.FinalPath);
+        if (registrationLease is null) throw new DownloadBusyException(job.FinalPath);
+        var existing = store.Load().FirstOrDefault(j => StateStore.SameTarget(j.FinalPath, job.FinalPath));
         if (existing is not null)
         {
             if (nonInteractive && string.Equals(existing.Url, job.Url, StringComparison.Ordinal))
@@ -278,6 +296,47 @@ internal static class Program
     }
 
     private static async Task<int> RunDownloadAsync(DownloadJob job, StateStore store)
+    {
+        try
+        {
+            // Keep the lease for the entire transfer, including every retry and
+            // final rename. The OS releases the handle on process exit/crash.
+            using var lease = store.TryAcquireTarget(job.FinalPath);
+            if (lease is null)
+            {
+                Console.WriteLine($"Skipping {job.FileName}: already active in another session.");
+                return 3;
+            }
+
+            // The menu snapshot may be stale. Never resume with a checkpoint
+            // read before obtaining ownership of the destination.
+            var current = store.Reload(job);
+            if (current is null)
+            {
+                if (File.Exists(job.FinalPath))
+                {
+                    Console.WriteLine($"Already completed: {job.FinalPath}");
+                    return 0;
+                }
+                Console.Error.WriteLine($"Saved job no longer exists: {job.Id}. Refresh the menu.");
+                return 1;
+            }
+            if (!StateStore.SameTarget(current.FinalPath, job.FinalPath))
+            {
+                Console.Error.WriteLine("Saved job destination changed. Refresh the menu.");
+                return 1;
+            }
+            return await RunOwnedDownloadAsync(current, store);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
+            or ArgumentException or NotSupportedException)
+        {
+            Console.Error.WriteLine($"Could not access download state: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunOwnedDownloadAsync(DownloadJob job, StateStore store)
     {
         CancellationToken ct = Shutdown.Token;
         _downloading = true;
@@ -708,6 +767,8 @@ internal static class Program
 
     private sealed record Reply(HttpResponseMessage Response, string? HubIdentity);
     private sealed class StopDownloadException(string message) : Exception(message) { }
+    private sealed class DownloadBusyException(string target)
+        : Exception($"Already active in another session: {target}") { }
     private sealed class RetryDownloadException(string message, TimeSpan? retryAfter) : Exception(message)
     {
         public TimeSpan? RetryAfter { get; } = retryAfter;
@@ -735,6 +796,46 @@ internal static class Program
     private sealed class StateStore(string directory)
     {
         private string StatePath(DownloadJob job) => Path.Combine(directory, job.Id + ".json");
+
+        // Windows paths are case-insensitive in normal use. A stable target
+        // key covers both new jobs and older saved jobs with arbitrary IDs.
+        private static string TargetKey(string path) => Path.GetFullPath(path).ToUpperInvariant();
+        public static bool SameTarget(string first, string second) =>
+            string.Equals(TargetKey(first), TargetKey(second), StringComparison.Ordinal);
+
+        public FileStream? TryAcquireTarget(string target)
+        {
+            string locks = Path.Combine(directory, ".locks");
+            Directory.CreateDirectory(locks);
+            string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(TargetKey(target))));
+            string path = Path.Combine(locks, key + ".lock");
+            try
+            {
+                // File existence is not ownership. Only an open exclusive handle
+                // is a lock. Do not delete lock files: deleting/recreating them
+                // could let competing processes acquire different handles.
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33)
+            {
+                // Windows ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+                return null;
+            }
+        }
+
+        public bool IsActive(DownloadJob job)
+        {
+            using var lease = TryAcquireTarget(job.FinalPath);
+            return lease is null;
+        }
+
+        public DownloadJob? Reload(DownloadJob job)
+        {
+            try { return ReadJob(StatePath(job)); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+
         public void Save(DownloadJob job)
         {
             string path = StatePath(job);
@@ -747,27 +848,36 @@ internal static class Program
             File.Move(temp, path, overwrite: true);
         }
         public void Delete(DownloadJob job) => File.Delete(StatePath(job));
+        private static DownloadJob ReadJob(string path)
+        {
+            // Permit atomic state replacement/deletion while another instance
+            // reads a snapshot. The opened handle continues to refer to that
+            // complete JSON version even if a newer checkpoint replaces it.
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            var job = JsonSerializer.Deserialize(stream, DownloadJsonContext.Default.DownloadJob);
+            if (job is null || !Guid.TryParseExact(job.Id, "N", out _) ||
+                !string.Equals(Path.GetFileNameWithoutExtension(path), job.Id, StringComparison.OrdinalIgnoreCase) ||
+                !Uri.TryCreate(job.Url, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
+                !string.IsNullOrEmpty(uri.UserInfo) || !Path.IsPathFullyQualified(job.DirectoryPath) ||
+                !ValidFileName(job.FileName) || job.DurableBytes < 0 || job.TotalBytes is < 0 ||
+                (job.ReadyToCommit && job.TotalBytes != job.DurableBytes))
+                throw new JsonException("Invalid download state.");
+            return job;
+        }
+
         public List<DownloadJob> Load()
         {
             var jobs = new List<DownloadJob>();
             foreach (string path in Directory.EnumerateFiles(directory, "*.json"))
             {
-                try
-                {
-                    using var stream = File.OpenRead(path);
-                    var job = JsonSerializer.Deserialize(stream, DownloadJsonContext.Default.DownloadJob);
-                    if (job is null || !Guid.TryParseExact(job.Id, "N", out _) ||
-                        !string.Equals(Path.GetFileNameWithoutExtension(path), job.Id, StringComparison.OrdinalIgnoreCase) ||
-                        !Uri.TryCreate(job.Url, UriKind.Absolute, out var uri) || !IsHttp(uri) ||
-                        !string.IsNullOrEmpty(uri.UserInfo) || !Path.IsPathFullyQualified(job.DirectoryPath) ||
-                        !ValidFileName(job.FileName) || job.DurableBytes < 0 || job.TotalBytes is < 0 ||
-                        (job.ReadyToCommit && job.TotalBytes != job.DurableBytes))
-                        throw new JsonException("Invalid download state.");
-                    jobs.Add(job);
-                }
+                try { jobs.Add(ReadJob(path)); }
+                // Another session may have completed since enumeration.
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
                 catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or ArgumentException)
                 {
-                    Console.WriteLine($"Skipping unreadable state {Path.GetFileName(path)}: {ex.Message}");
+                    Console.Error.WriteLine($"Skipping unreadable state {Path.GetFileName(path)}: {ex.Message}");
                 }
             }
             return jobs.OrderBy(j => j.CreatedUtc).ToList();
